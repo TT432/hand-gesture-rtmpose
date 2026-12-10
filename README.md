@@ -42,8 +42,8 @@
 .venv-trt\Scripts\python.exe py\smoke_two_hand.py
 ```
 
-双手合成图 `.dev/fixtures/hand_two_edges_1280x720.png` 跑 3 帧须凑齐 2 只手且每只 21 点全强点；单手图跑
-3 帧须恰好 1 只手（原 `tests/fixtures/hand.png` 已随测试目录删除，缺图时该段跳过）。
+双手合成图 `py/fixtures/hand_two_edges_1280x720.png` 跑 3 帧须至少 2 帧凑齐 2 只手且每只 21 点全强点；
+单手图 `py/fixtures/hand.png` 跑 3 帧须恰好 1 只手（两张夹具都在仓库内，任一缺失即失败、退出码 1）。
 
 ## 当前能力
 
