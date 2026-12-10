@@ -734,8 +734,6 @@ def htt_dedupe_claims(claims):
             continue
         j, why = clash
         win, lose, reason = htt_dedupe_pick(claims[j], cl)   # 已降序 → 先保留的更可信
-        lose["dedupe_why"] = why
-        lose["dedupe_keep_reason"] = reason
         dropped.append((lose, win, why, reason))
     kept.sort()
     return [claims[i] for i in kept], dropped
@@ -1724,8 +1722,7 @@ class HttTracker:
         """
         dup = []
         claims = [{"bbox": t["bbox"], "kpsBox": htt_kps_bbox(t["kps21"], self._w, self._h),
-                   "kind": "track", "_cred": htt_track_cred(t), "trackId": t["id"], "track": t,
-                   "accepted": True, "misses": int(t["misses"])}
+                   "kind": "track", "_cred": htt_track_cred(t), "trackId": t["id"], "track": t}
                   for t in self.tracks if t["misses"] == 0]
         _kept, dropped = htt_dedupe_claims(claims)
         for lose, win, why, reason in dropped:
@@ -1736,9 +1733,7 @@ class HttTracker:
                                "再比 kpsScoreMean、det 分、面积），本帧不进输出、不进手性票窗"
                                % (win["trackId"], why, reason))
             dup.append({"id": t["id"], "why": t["dropReason"], "bbox": t["bbox"]})
-            track_diag.append({"id": t["id"],
-                               "stage": "post_acquire_dedupe",
-                               "bbox": t["bbox"],
+            track_diag.append({"id": t["id"], "stage": "post_acquire_dedupe", "bbox": t["bbox"],
                                "accepted": False, "misses": t["misses"],
                                "keptTrackId": win["trackId"], "dedupe_keep_reason": reason,
                                "dropReason": t["dropReason"]})
