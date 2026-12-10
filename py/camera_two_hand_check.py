@@ -1,12 +1,16 @@
 """给用户手动跑的双手摄像头验证：开 index 0 → 3 秒倒计时 → 采 ~5 秒（≤60 帧）→ 带标注预览窗口。
 
-检测/pose/闸门一律复用 py/hand_detect_two.py 的 Detector / Pose / run（阈值 0.07、21 点闸门、
-逐手 RTMPose fp16 全部原样，不做任何阈值改动）；摄像头打开复用 py/cams.py 的分辨率协商。
-每帧跑 hand_detect_two.run(windows=True)：检测器优先 TRT fp16 引擎，窗口顺序 ①full 整帧 → 凑不满 2 只
-再用 ②left_half ③right_half 半幅兜底 → 凑满 2 只通过 21 点闸门的手立即停；pose 按需花
-（单窗口只取分数 top-2，整帧上界 6 次；无全帧共享预算、无 rank 截断）。
-det_ms 只含检测（前向同步后停表 + numpy NMS）、pose_ms 只含 pose，两者与 total_ms 都报中位数；
-windows_used / hit_mode 的分布与逐候选丢弃原因写 .dev/two_hand_camera_report.json，末行 JSON 给汇总。
+两种模式（CTHC_MODE_ENV 环境变量选，默认 track）：
+  track（默认）= py/hand_track_two.py 的 Track-by-Pose 主路径：每个 track 逐帧 pose 更新，检测器只在
+                缺手（有效 track < 2）/ 定期（≥15 帧）/ 某 track 连续丢 ≥3 帧时触发，候选不按分数截断
+                （几何预筛 + 面积降序前 12 + 全帧 pose 上限 8）。
+  detect      = 旧实现 py/hand_detect_two.py run(windows=True)：整帧 → 左右半幅兜底，单窗口按分数 top-2
+                pose，留作对照。
+阈值与 21 点闸门两者完全一致（det_score ≥ 0.07、detect_image.gate_verdict + kpsScoreMean ≥ 0.30），
+不做任何阈值改动；摄像头打开复用 py/cams.py 的分辨率协商。
+det_ms 只含检测、pose_ms 只含 pose，两者与 total_ms 都报中位数；另报 track_frames（检测器未触发、
+只靠 pose 跟踪的帧数）、detect_frames（触发了检测器的帧数）、poses_per_frame_median（每帧 pose 次数中位数）。
+逐帧窗口/候选/track 命中与丢弃原因写 .dev/two_hand_camera_report.json，末行 JSON 给汇总。
 最佳帧（优先「2 手 + 两只 21 点全强点」）标注后落 _shots/two_hand_camera.png；末行打印单行 JSON。
 
 本文件只在 cthc_run() / __main__ 里打开摄像头与 window：import 本模块无摄像头、无窗口、无推理会话副作用。
@@ -29,6 +33,7 @@ from PIL import Image, ImageDraw, ImageFont             # noqa: E402
 import cams as cam_mod                                  # noqa: E402
 import detect_image as di                               # noqa: E402
 import hand_detect_two as hd2                           # noqa: E402
+import hand_track_two as htt                            # noqa: E402
 from trt_backend import trt_register_dll                # noqa: E402
 
 CTHC_CAM_INDEX = 0
@@ -42,6 +47,9 @@ CTHC_SHOT = os.path.join(ROOT, CTHC_SHOT_REL)
 CTHC_REPORT_REL = ".dev/two_hand_camera_report.json"
 CTHC_REPORT = os.path.join(ROOT, CTHC_REPORT_REL)
 CTHC_EXIT_CAM_FAIL = 3
+CTHC_MODE_DEFAULT = "track"
+CTHC_MODES = ("track", "detect")
+CTHC_MODE_ENV = "GESTURE_TWO_HAND_MODE"
 CTHC_WINDOW = "双手验证 · Q 提前结束"
 CTHC_BONES = ((0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
               (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15),
@@ -106,10 +114,26 @@ def cthc_draw_hand(frame_bgr, hand):
     return [(b[0], max(0, b[1] - 26), text, color)]
 
 
+def cthc_mode(mode=None):
+    """模式选择：显式参数 > 环境变量 GESTURE_TWO_HAND_MODE > 默认 track；非法值回落到默认并留痕。"""
+    value = mode or os.environ.get(CTHC_MODE_ENV) or CTHC_MODE_DEFAULT
+    value = str(value).strip().lower()
+    return value if value in CTHC_MODES else CTHC_MODE_DEFAULT
+
+
+def cthc_engine(mode, det, pose, thr, geom):
+    """按模式给出逐帧函数：track 走有状态跟踪器（同一实例跨帧记住 track），detect 走旧窗口方案。"""
+    if mode == "track":
+        tracker = htt.HttTracker(det, pose, thr, geom)
+        return {"mode": mode, "frame": lambda img, tag: tracker.frame(img, tag)}
+    return {"mode": mode, "frame": lambda img, tag: hd2.run(det, pose, img, tag, thr, geom)}
+
+
 def cthc_frame_record(rec, idx):
     """一帧的紧凑记录（含每手 21 点有效性 + 窗口命中分布），供统计与最佳帧挑选用。
 
-    用 rec["handsFull"]：run() 里 rec["hands"] 是裁剪视图（没有 kps21 / accepted），handsFull 才是全量手。
+    用 rec["handsFull"]：run()/Tracker.frame() 里 rec["hands"] 是裁剪视图（没有 kps21 / accepted），
+    handsFull 才是全量手。detect_ran / poses 在两种模式下都取得到（旧 rec 无这两字段时按窗口推断）。
     """
     hands = []
     for hh in rec["handsFull"]:
@@ -119,15 +143,18 @@ def cthc_frame_record(rec, idx):
                       "kps_strong": int(hh["kpsStrong"]), "kps_valid": int(hh["kpsStrong"]) == 21,
                       "kps_mean": hh["kpsScoreMean"], "window": hh.get("window"),
                       "clipped": hh.get("clipped")})
+    windows = rec["diagnostics"]["windows"]
     return {"i": idx, "hands": hands, "det_ms": rec["det_ms"], "pose_ms": rec["pose_ms"],
             "total_ms": rec["total_ms"], "windows_run": rec["windowsPasses"],
             "windows_used": rec["windows_used"], "hit_mode": rec["hitMode"],
+            "detect_ran": bool(rec.get("detectRan", bool(rec["windowsPasses"]))),
+            "poses": int(rec.get("posesUsed", sum(d["poses"] for d in windows))),
             "stop_reason": rec["stopReason"],
             "cand_reasons": [[d["window"],
                               [[round(c["score"], 4), "".join(c["clipped"]),
                                 (c.get("verified") or {}).get("accepted"),
                                 (c.get("dropReason") or "")[:60]] for c in d["cands"]]]
-                             for d in rec["diagnostics"]["windows"]]}
+                             for d in windows]}
 
 
 def cthc_key(fr):
@@ -224,30 +251,42 @@ def cthc_drop_reasons(frames):
     return dict(sorted(out.items(), key=lambda kv: -kv[1])[:12])
 
 
-def cthc_run(res):
+def cthc_run(res, mode=None):
     """整个验证流程（摄像头/窗口/会话都只在这里出现）；末行 JSON 由 cthc_finish 统一打印。"""
     trt_register_dll()
+    mode = cthc_mode(mode)
+    res["mode"] = mode
     try:
         det, pose = hd2.Detector(), hd2.Pose()
     except Exception as exc:                             # noqa: BLE001 - 模型/DLL 缺失必须原文上抛
         return cthc_finish(res, "模型会话初始化失败：%s: %s" % (type(exc).__name__,
                                                                str(exc)[:300]), 1)
     thr, geom = di.gate_thresholds(), di.gate_config()
+    engine = cthc_engine(mode, det, pose, thr, geom)
     res["detector"] = {"backend": det.backend,
                        "engine": os.path.relpath(hd2.DET_ENGINE, ROOT).replace("\\", "/")
                        if det.backend == "trt" else None,
                        "ortFallbackError": det.error}
-    res["notes"].append("检测器：%s（%s）；检测阈值 det_score>=%.2f（hand_detect_two.DET_SCORE_THR 原样，"
-                        "未改），21 点闸门 gate_verdict + kpsScoreMean>=%.2f"
-                        % (det.backend,
-                           os.path.relpath(hd2.DET_ENGINE, ROOT).replace("\\", "/")
-                           if det.backend == "trt" else "onnxruntime CPU 回退",
+    res["notes"].append("模式：%s（%s）；检测器 %s；检测阈值 det_score>=%.2f（未改），21 点闸门 "
+                        "gate_verdict + kpsScoreMean>=%.2f"
+                        % (mode,
+                           "Track-by-Pose 主路径 + Detect-on-Demand" if mode == "track"
+                           else "旧窗口方案（整帧 + 左右半幅兜底，留作对照）",
+                           det.backend,
                            hd2.DET_SCORE_THR, hd2.GATE_KPS_MEAN))
-    res["notes"].append("每帧 hand_detect_two.run(windows=True)：窗口顺序 ①full 整帧 → ②left_half → "
-                        "③right_half（半幅兜底）→ 凑满 2 只通过闸门的手立即停；"
-                        "pose 按需（单窗口只取分数 top-%d，整帧上界 %d 次）；"
-                        "det_ms 只含检测、pose_ms 只含 pose，均报中位数"
-                        % (hd2.POSE_TRIES_PER_WINDOW, hd2.POSE_TRIES_PER_WINDOW * 3))
+    if mode == "track":
+        res["notes"].append("每帧 hand_track_two.HttTracker.frame()：%d 个 track 各做一次 pose（bbox 外扩 "
+                            "%.1f 裁剪 → 21 点闸门，过闸即更新，不跑检测器）；检测器仅在 缺手(有效 track<2)/"
+                            "定期(≥%d 帧)/某 track 连续丢 ≥%d 帧 时触发，候选几何预筛 + 面积降序前 %d + "
+                            "全帧 pose 上限 %d；det_ms 只含检测、pose_ms 只含 pose，均报中位数"
+                            % (htt.MAX_TRACKS, htt.TRACK_PAD, htt.DET_PERIOD, htt.MISS_DETECT,
+                               htt.CAND_VERIFY_MAX, htt.POSE_CAP_FRAME))
+    else:
+        res["notes"].append("每帧 hand_detect_two.run(windows=True)：窗口顺序 ①full 整帧 → ②left_half → "
+                            "③right_half（半幅兜底）→ 凑满 2 只通过闸门的手立即停；"
+                            "pose 按需（单窗口只取分数 top-%d，整帧上界 %d 次）；"
+                            "det_ms 只含检测、pose_ms 只含 pose，均报中位数"
+                            % (hd2.POSE_TRIES_PER_WINDOW, hd2.POSE_TRIES_PER_WINDOW * 3))
     res["notes"].append("预览窗与标注图都不做镜像；手性按原图叉积判定（与 py/app.py 一致）")
 
     cap, why, info = cthc_cam_open(cv2, CTHC_CAM_INDEX)
@@ -262,8 +301,7 @@ def cthc_run(res):
         f0 = cam_mod.cams_grab_frame(cv2, cap)
         if f0 is None:
             return cthc_finish(res, "摄像头已打开但读不到首帧（驱动给了空帧）", CTHC_EXIT_CAM_FAIL)
-        hd2.run(det, pose, cv2.cvtColor(f0, cv2.COLOR_BGR2RGB), "warmup", thr, geom,
-                windows=False)                            # 会话首次前向不计时
+        engine["frame"](cv2.cvtColor(f0, cv2.COLOR_BGR2RGB), "warmup")   # 会话首次前向不计时
 
         print("请把两只手举到画面里（%d 秒倒计时）" % CTHC_COUNTDOWN_S, flush=True)
         t_end = time.perf_counter() + CTHC_COUNTDOWN_S
@@ -290,13 +328,14 @@ def cthc_run(res):
                 continue
             fails = 0
             idx = len(frames) + 1
-            rec = hd2.run(det, pose, cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), "cam", thr, geom)
+            rec = engine["frame"](cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), "cam")
             fr = cthc_frame_record(rec, idx)
             frames.append(fr)
             left_s = max(0.0, CTHC_CAPTURE_S - (time.perf_counter() - t0))
             items = [(12, 12, "第 %d 帧 | 检出 %d 手 | 剩余 %.1fs | 按 Q 结束"
                       % (idx, len(fr["hands"]), left_s), CTHC_HUD_BGR),
-                     (12, 36, "det %.1fms  total %.1fms" % (fr["det_ms"], fr["total_ms"]),
+                     (12, 36, "%s | det %.1fms  pose×%d  total %.1fms"
+                      % (fr["hit_mode"], fr["det_ms"], fr["poses"], fr["total_ms"]),
                       CTHC_WARN_BGR)]
             for hand in rec["handsFull"]:
                 items += cthc_draw_hand(frame, hand)
@@ -305,6 +344,7 @@ def cthc_run(res):
                               "scores": [h["det_score"] for h in fr["hands"]],
                               "kpsStrong": [h["kps_strong"] for h in fr["hands"]],
                               "windows": fr["windows_run"], "hitMode": fr["hit_mode"],
+                              "detectRan": fr["detect_ran"], "poses": fr["poses"],
                               "det_ms": fr["det_ms"], "pose_ms": fr["pose_ms"],
                               "total_ms": fr["total_ms"]},
                              ensure_ascii=True), flush=True)
@@ -331,14 +371,18 @@ def cthc_run(res):
         res["hit_mode_counts"] = cthc_count(f["hit_mode"] for f in frames)
         res["single_window_frames"] = res["hit_mode_counts"].get("full_only", 0)
         res["fallback_frames"] = res["hit_mode_counts"].get("half_fallback", 0)
+        res["track_frames"] = sum(0 if f["detect_ran"] else 1 for f in frames)
+        res["detect_frames"] = sum(1 for f in frames if f["detect_ran"])
+        res["poses_per_frame_median"] = round(statistics.median(f["poses"] for f in frames), 3)
         res["drop_reasons"] = cthc_drop_reasons(frames)
         try:
             with open(CTHC_REPORT, "w", encoding="utf-8") as fh:
-                json.dump({"detector": res.get("detector"), "frames": frames,
+                json.dump({"mode": mode, "detector": res.get("detector"), "frames": frames,
                            "summary": {k: res.get(k) for k in
-                                       ("frames", "frames_with_2hands", "det_ms_median",
+                                       ("mode", "frames", "frames_with_2hands", "det_ms_median",
                                         "pose_ms_median", "total_ms_median", "windows_used",
-                                        "hit_mode_counts", "drop_reasons")}},
+                                        "hit_mode_counts", "track_frames", "detect_frames",
+                                        "poses_per_frame_median", "drop_reasons")}},
                           fh, ensure_ascii=False, indent=1)
             res["report"] = CTHC_REPORT_REL
         except OSError as exc:
@@ -364,16 +408,19 @@ def cthc_run(res):
                              "最佳帧手数 %d、强点 %s" % (bfr["i"], len(bfr["hands"]),
                                                     [h["kps_strong"] for h in bfr["hands"]])))
     res["ok"] = bool(frames and res["frames_with_2hands"] > 0 and res["saved_image"])
-    print("已保存标注图 %s；检出 2 手的帧 %d/%d"
-          % (res["saved_image"] or "（未保存）", res["frames_with_2hands"], len(frames)), flush=True)
+    print("已保存标注图 %s；检出 2 手的帧 %d/%d（模式 %s：只靠 pose 跟踪 %d 帧、触发检测器 %d 帧、"
+          "每帧 pose 中位 %.1f 次）"
+          % (res["saved_image"] or "（未保存）", res["frames_with_2hands"], len(frames), mode,
+             res["track_frames"], res["detect_frames"], res["poses_per_frame_median"] or 0.0), flush=True)
     return cthc_finish(res, None, 0 if res["ok"] else 1)
 
 
 if __name__ == "__main__":
-    RES = {"ok": False, "frames": 0, "max_hands": 0, "frames_with_2hands": 0,
+    RES = {"ok": False, "mode": None, "frames": 0, "max_hands": 0, "frames_with_2hands": 0,
            "det_ms_median": None, "pose_ms_median": None, "total_ms_median": None,
            "windows_used": None, "hit_mode_counts": None, "single_window_frames": 0,
-           "fallback_frames": 0, "drop_reasons": None, "report": None,
+           "fallback_frames": 0, "track_frames": 0, "detect_frames": 0,
+           "poses_per_frame_median": None, "drop_reasons": None, "report": None,
            "hands_best": [], "saved_image": None, "notes": []}
     try:
         CODE = cthc_run(RES)
