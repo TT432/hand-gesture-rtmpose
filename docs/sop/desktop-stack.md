@@ -109,3 +109,22 @@ TTA 降级策略（`app.app_tta_guard`）：前 `REALTIME_TTA_WARMUP = 8` 帧含
 - **引擎策略（修正前一版错误结论）**：动态 batch 引擎 `py/engines/end2end_fp16_dyn.engine` 在统一口径下 B=1 **1.41 ms** / B=2 **1.54 ms** / B=4 **1.84 ms**；静态 `end2end_fp16.engine` 串行跑 1/2/4 次为 1.26 / 2.48 / 4.93 ms。结论：**单手用静态 batch=1；双手或含 flip-TTA（2～4 路）改用动态 batch-4，快 2.68×**。
 - **前一版「动态 batch 更慢」为何错**：① `py/trt_batch_probe.py` 当时的计时把 engine/context 开销混进单次前向——同轮同引擎在 `trt_bench` 里 1.46 ms、在 `batch_probe` 里 4.31 ms，虚高 2.95×；② 电池轮又拿 B=1 作基准横向比。统一口径（buffer 预分配复用、每次前向显式同步、`WARMUP=2` / `RUNS=20`）后才是上面那组数字。
 - **已知坑**：① PyPI 没有 Windows `nvinfer` DLL 的 wheel；② `tensorrt-cu12-libs` 无 `win_amd64` 分发（`No matching distribution`）；③ TRT 11.5 python 绑定无 `BuilderFlag.FP16`（仅 22 个非精度成员），fp16 只能靠 strongly-typed ONNX；④ `detect_image._decode` 只取 `arr[0]`，喂 batch>1 会静默丢样本（实测偏差 **291 px**）——**采用动态批量前必须先把 SimCC 解码向量化**；⑤ `end2end_fp16_dyn.engine` 与静态引擎的 21 点差异实测 **2.008 px**。
+
+## 外部静态走查结论
+
+外部静态走查 13 条已全部核验；下表结论照抄核验记录，未改写。「未改」项是**有意取舍**，不是待办。
+
+| 条目 | 判定 | 处理 | 证据/提交 |
+|---|---|---|---|
+| c1（kps 第三列当 z 用） | 成立但影响极小 | 当前不改特征数学，仅标注：将来若改特征维度或尺度归一，必须用 py 侧数据重标 `SCORE_K`（0.42 继承自浏览器版） | 第三列是 SimCC 分数（0~1，非深度；放大 2× 分数不变即证）；归一化后 z 项 ≤0.0036，对距离最坏贡献 0.0046 = 判定预算的 1.1% |
+| c2（开口 DTW 重复触发） | 成立，已修 | 同一段轨迹不再重复命中 | 原实测同一段轨迹命中 5 次（间隔 528ms、终点距最新帧 1980ms）；修复后 S1 单次手势=1 次命中、S2 重复 5 次手势=5 次（间隔 1503ms）、S3 不应期内其它模板可独立命中（对照旧码：S1=5 且 B 永不命中）；`d601bfb` |
+| c3（unknown 手性录制崩溃） | 成立，已修 | 录制入口要求手性确定；模板写入异常捕获 `(ValueError, OSError)` 且回滚内存，不再 `exit(1)` | `d601bfb`、`14ed0e1` |
+| c4（未镜像时手性符号反了） | 不成立 | 不改；前提是**手掌朝相机**，手背朝相机或镜像输入会反号 | 代码全程无 `cv2.flip`；y 向下坐标系里 `cross>0` = 顺时针 = 拇指落在图像右侧 = 右手；用户面向相机时其左手落在画面右侧 → 判 `left` 正确，与真机两次实测一致 |
+| c5（录制结束 `input()` 阻塞主循环） | 成立，已修 | 改守护线程 + 队列非阻塞，取消时重置匹配器与时间基准 | `c932e90`、`d6e1f38` |
+| c6（DTW 拖慢并误关 flip TTA） | 成立，已修 | `steps` 只记 `tDetect`；DTW 最多每 2 帧一次；TTA 守卫阈值改 30ms 并改口径注释 | 实测每帧一次 100 次/105.49ms → 每 2 帧一次 50 次/56.69ms；TTA 实测 25ms 不关、31ms 关；`c932e90`、`14ed0e1` |
+| c7（切摄像头不清状态等） | 成立，已修 | `roi`/`matcher`/`last_match` 清理、`steps` 定长、标题仅切换时设 | `d601bfb`、`14ed0e1` |
+| c8（配置分裂） | 成立，已修 | `DEFAULT_CONFIG` 补齐 `min_area_ratio`/`max_area_ratio`/`min_tip_spread`/`weak_min_score`/`finger_kps_min`；`gate_config`/`fold_conf_min` 支持显式覆盖（缓存 key 含 mtime 与 overrides）；`app` 显式透传 | 实测 `min_area_ratio=0.9` → 0/30 检出、`weak_min_score=0.95` 全丢、默认 cfg 与 `py/config.json` 完全一致；`4895638` |
+| c9（标定过松且不可重来） | 成立，已修 | 标定样本过滤 `weak`/低置信/拇指内收帧，新增 `K` 键重标定 | `c932e90` |
+| c10（镜像还原差 1px、分数取 min） | 部分成立 | **未改**，留作已知取舍 | `flip_map` 用 `width-x`、`hn_mirror` 用 `(width-1)-x`，差 1px（均值后 0.5px，可忽略）；`flip_merge` 分数取 `min` 比官方「合并 SimCC 分布再取峰」更严，但阈值本就在含 TTA 的 min 口径下标定（`score_probe.py` 记录 pos 0.5094/余量 +0.024） |
+| c11（`TRTSession` 无 `cudaFree`、`execute_v2` 传参类型） | 部分成立 | **未改**，记为已知限制 | 显存为进程级、不逐帧泄漏；`execute_v2` 分支在 TRT 11 走 `execute_async_v3` 时不可达 |
+| c12（`GATE_KPS_MEAN` 硬编码、`rot_tile` 旋转方向） | 部分成立 | **未改**，记为已知限制 | 仅影响探针脚本（`app.py`/`track.py` 不导入 `hand_detect_two`）；`GATE_KPS_MEAN=0.30` 与当前 `weak_min_score=0.30` 恰好重合，若将来调低 `weak_min_score` 需同步 |
