@@ -2,11 +2,13 @@
 
 两种模式（CTHC_MODE_ENV 环境变量选，默认 track）：
   track（默认）= py/hand_track_two.py 的 Track-by-Pose 主路径：每个 track 逐帧 pose 更新，检测器四档触发
-                  （无 track 立即 / 有效 track<2 且冷却 5 帧 / 定期 ≥15 帧 / 某 track 连续 miss 刚到 3
-                  帧），prune 阈值 6 帧、miss 期间沿用上一次成功的 bbox 继续 pose；检测准入面积下限
-                  0.0008、spawn 分数阈值 0.05（已有 2 个有效 track 时仍用 0.07），候选按面积降序取前 12
-                  个验证、全帧 pose 上限 8；接受前后各做一次同手重复框抑制（IoU ≥ 0.30 或小框被大框
-                  包含 ≥ 0.80 时只留面积大的），跟踪阶段不做任何面积/宽高比过滤。
+                  （启动期 0 track 时**每帧**都跑 / 有效 track<2 且冷却 3 帧 / 定期 ≥15 帧 / 某 track 连续
+                  miss 刚到 3 帧），prune 阈值 6 帧、miss 期间沿用上一次成功的 bbox 继续 pose；检测准入面积
+                  下限 0.0008、最长边 ≥ 画面短边 4%（面积与边长同时越界才拒，两条各自命中次数分别记进
+                  pregate.side / pregate.area）、spawn 分数阈值 0.05（已有 2 个有效 track 时仍用 0.07），
+                  新候选裁剪外扩 1.6（track 更新仍 1.3）、候选按面积降序取前 12 个验证、全帧 pose 上限 8；
+                  接受前后各做一次同手重复框抑制（IoU ≥ 0.30 或小框被大框包含 ≥ 0.80 时只留面积大的），
+                  跟踪阶段不做任何面积/宽高比过滤。
   detect      = 旧实现 py/hand_detect_two.py run(windows=True)：整帧 → 左右半幅兜底，单窗口按分数 top-2
                 pose，留作对照。
 21 点闸门两者完全一致（detect_image.gate_verdict + kpsScoreMean ≥ 0.30，分数/链长/指尖展开判据未改）；
@@ -260,13 +262,15 @@ def cthc_notes(mode, backend):
                 htt.PREGATE_MIN_AREA, hd2.GATE_KPS_MEAN)]
     if mode == "track":
         notes.append("每帧 hand_track_two.HttTracker.frame()：%d 个 track 各做一次 pose（bbox 外扩 "
-                     "%.1f 裁剪 → 21 点闸门，过闸即更新，不跑检测器）；检测器四档触发：无 track 立即 /"
-                     "有效 track<2 且冷却 ≥%d 帧 / 定期 ≥%d 帧 / 某 track 连续 miss 刚到 %d 帧；prune "
-                     "阈值 %d 帧，miss 期间沿用上次成功的 bbox 继续 pose；候选面积降序前 %d + "
+                     "%.1f 裁剪 → 21 点闸门，过闸即更新，不跑检测器）；检测器四档触发：启动期 0 track "
+                     "时每帧检测（不受冷却/定期限制）/ 有效 track<2 且冷却 ≥%d 帧 / 定期 ≥%d 帧 / "
+                     "某 track 连续 miss 刚到 %d 帧；prune 阈值 %d 帧，miss 期间沿用上次成功的 bbox "
+                     "继续 pose；新候选裁剪外扩 %.1f（track 更新 %.1f）；候选面积降序前 %d + "
                      "全帧 pose 上限 %d；同手重复框抑制 IoU>=%.2f 或包含>=%.2f 只留面积大的；"
                      "det_ms 只含检测、pose_ms 只含 pose，均报中位数"
                      % (htt.MAX_TRACKS, htt.TRACK_PAD, htt.DET_COOLDOWN, htt.DET_PERIOD,
-                        htt.MISS_DETECT, htt.MISS_KILL, htt.CAND_VERIFY_MAX, htt.POSE_CAP_FRAME,
+                        htt.MISS_DETECT, htt.MISS_KILL, htt.CAND_PAD, htt.TRACK_PAD,
+                        htt.CAND_VERIFY_MAX, htt.POSE_CAP_FRAME,
                         htt.IOU_DEDUPE, htt.CONTAIN_DEDUPE))
     else:
         notes.append("每帧 hand_detect_two.run(windows=True)：窗口顺序 ①full 整帧 → ②left_half → "

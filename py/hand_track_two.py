@@ -8,10 +8,11 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    bbox 外扩 TRACK_PAD(1.3)× 裁剪 → 现有 RTMPose fp16 引擎 → 21 点闸门（口径与 hand_detect_two 完全一致：
    detect_image.gate_metrics/gate_verdict + kpsScoreMean≥0.30）→ 过闸门就更新 track（kps + bbox =
    21 点包围盒外扩 1.10），**不跑检测器**。
-② Detect-on-Demand（多档 + 冷却）：(a) 一个 track 都没有 → 立即触发；(b) 有效 track（misses<MISS_DETECT）
-   数 < 2 → 触发，但距上次检测 ≥ DET_COOLDOWN(5) 帧才试（最多每 5 帧补一次缺的那只手）；(c) 距上次检测
-   ≥ DET_PERIOD(15) 帧 → 定期触发；(d) 某 track 连续 miss 刚满 MISS_DETECT(3) 帧 → 立即补一次（只在
-   恰好第 3 帧触发，后续帧不再重复补）。检测候选先与已有 track 做 IoU(≥0.30) 关联：匹配上的只更新
+② Detect-on-Demand（多档 + 冷却）：(a) 一个 track 都没有 → **每帧都跑**（不受冷却与定期限制），直到
+   产出第一个 track（真机复跑 frames_track_count={0:5}，启动期 5 帧空窗就是这条缺的）；(b) 有效 track
+   （misses<MISS_DETECT）数 < 2 → 触发，但距上次检测 ≥ DET_COOLDOWN(3) 帧才试（最多每 3 帧补一次缺的
+   那只手）；(c) 距上次检测 ≥ DET_PERIOD(15) 帧 → 定期触发；(d) 某 track 连续 miss 刚满 MISS_DETECT(3)
+   帧 → 立即补一次（只在恰好第 3 帧触发，后续帧不再重复补）。检测候选先与已有 track 做 IoU(≥0.30) 关联：匹配上的只更新
    bbox（不重复跑 pose）；未匹配的新框才送 pose 验证。连续丢失 ≥ MISS_KILL(6) 帧才把 track 移出表
    （记进 diagnostics.pruned，不产生假手）；miss 期间沿用上一次成功的 bbox 继续 crop + pose（不是新
    检测），任何一帧过闸门就清零 misses。两条历史反例一起覆盖：「有效 track < 2 且无冷却」→ 单手场景
@@ -20,9 +21,14 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    每帧还记 track_count(0/1/2) 与第二只手缺席原因（没跑检测/没检测到/候选没过闸门/同手重复框/槽位满/
    pass 后被 prune），末行 JSON 给 frames_track_count 与 second_track_miss_reasons 两个聚合。
 ③ 候选验证：det_score ≥ SPAWN_SCORE_THR(0.05)（已有 2 个有效 track 时仍用 FULL_SCORE_THR 0.07）且过
-   廉价几何预筛（面积占比 0.0008~max_area_ratio、宽高比 0.35~2.5、bbox 最长边 ≥ 画面短边的 8%）的候选
-   才送 pose；按**面积降序**（真手更像大框，不是按分数）只验前 CAND_VERIFY_MAX(12) 个；全帧 pose 次数
-   上限 POSE_CAP_FRAME(8)（含跟踪用掉的）。每个候选「在哪一步被丢」（score / pregate / dedupe /
+   廉价几何预筛（面积占比 0.0008~max_area_ratio、宽高比 0.35~2.5；面积与最长边两条**同时**越界才拒——
+   真机复跑里 maxSide 35~52px（短边 720 的 4.9%~7.2%）被旧的单条 8% 判据拒了 60+ 次，而面积占比是正常
+   量级；两条判据各自的命中次数分别记在 pregate.side / pregate.area）的候选才送 pose；按**面积降序**
+   （真手更像大框，不是按分数）只验前 CAND_VERIFY_MAX(12) 个；全帧 pose 次数上限 POSE_CAP_FRAME(8)
+   （含跟踪用掉的）。候选裁剪外扩用 CAND_PAD(1.6) 而不是跟踪的 TRACK_PAD(1.3)：真机
+   detected_but_pose_gate 9 次的候选大多是小框，1.3 倍只留极窄上下文、pose 容易掉分；每个没过闸门的
+   候选都把「bbox 面积 / 宽高比 / 裁剪后再检测的 kpsScoreMean / cropRect」记进 diagnostics.poseGate。
+   每个候选「在哪一步被丢」（score / pregate / dedupe /
    pose_cap / gate / full / dedupe_post / area_trunc / linked）都记进 diagnostics。
 ④ 同手去重（真机单手场景两个嵌套框被同时接受、track_frames=0 的根因）：IoU ≥ IOU_DEDUPE(0.30) 或
    小框被大框覆盖 ≥ CONTAIN_DEDUPE(0.80) 即判为同一只手、只留面积大的那个。**接受前**跑一次（省掉小框
@@ -93,6 +99,10 @@ import hand_detect_two as hd2                            # noqa: E402
 from trt_backend import TRTSession, trt_register_dll         # noqa: E402
 
 TRACK_PAD = 1.3                 # track bbox 裁剪外扩倍数（每帧 pose 的输入上下文）
+# 检测器**新候选**验证时的裁剪外扩：比跟踪用的 1.3 松一档。真机 detected_but_pose_gate 的候选多是
+# 「手+手指尖刚好贴边」的小框，1.3 倍裁出来只剩极窄上下文，21 点分数掉到 0.30 以下；1.6 倍留出更多
+# 手腕/边缘上下文。跟踪更新仍用 1.3（track bbox 已由 21 点包围盒收敛，放大反而让手变小、分数下降）。
+CAND_PAD = 1.6
 # —— 双手合并批量前向（同帧两只手的 crop 拼成 B=2 一次前向）——
 BATCH_POSE = True               # 总开关：动态引擎缺失/pose 不是真 hd2.Pose 时自动回落逐手串行
 # 批量路径的预处理实现：pil = PIL letterbox（与现网逐位等价，关键点偏差 0px）；
@@ -116,7 +126,9 @@ CAND_VERIFY_MAX = 12            # 面积降序只验前 12 个候选
 DET_PERIOD = 15                 # 距上次检测 ≥ 15 帧强制触发一次
 # 补缺那只手的冷却：有效 track < 2 时最多每 DET_COOLDOWN 帧试一次检测。没有冷却的话单手场景每帧都跑
 # 检测器（旧版 track_frames=0）；冷却太大会让第二只手出现后迟迟抓不到（验收要求 5 帧内捕获）。
-DET_COOLDOWN = 5
+# 5→3：真机 second_track_miss_reasons 里 no_detect(冷却/定期未到) 占 16 次，冷却是第二只手「看见但没
+# 去抓」的主要来源。启动期（一个 track 都没有）不走这条冷却，见 frame() 的 (a) 档。
+DET_COOLDOWN = 3
 MISS_DETECT = 3                 # 某 track 连续 miss 到第 3 帧 → 立即补一次检测
 # prune 阈值 3→6：pose 抖动时单帧不连续 miss 累计到 3 就被删，是第二只手「悄悄消失」的机理之一。
 # miss 期间一直用上一次成功的 bbox 做 crop + pose（不是新检测），过闸门即清零，所以放宽到 6 帧只是
@@ -130,7 +142,10 @@ CONTAIN_DEDUPE = 0.80           # 交集 / 小框面积 ≥ 0.80（小框被大�
 # py/fixtures/hand.png 里那只竖直手的检测框实测 207x522 px（aspect 0.3961，见
 # .dev/hand_track_two_report.json 里该用例的 pregate 丢弃记录），卡 0.4 会把真手挡在 pose 之前。
 ASPECT_RANGE = (0.35, 2.5)
-MIN_SIDE_FRAC = 0.08            # 廉价几何预筛：最长边 ≥ 画面短边的 8%
+# 廉价几何预筛：最长边 ≥ 画面短边 × 4%。原值 8% 是从「画面里手不会太小」推的，真机复跑被打脸：
+# 真手框 maxSide 只有 35~52px（1280x720 的短边 720 → 8% = 57.6px），drop_reasons 里这条拒了 60+ 次。
+# 4%（=28.8px）只挡真正退化的碎框，把关交给 21 点闸门。面积那条同时越界才拒，见 htt_pregate_metrics。
+MIN_SIDE_FRAC = 0.04
 GATE_KPS_MEAN = hd2.GATE_KPS_MEAN
 # 检测准入的面积下限：真机单手场景真手框的面积占比只有 0.0010~0.0030，卡 config 的 0.005 会把真手
 # 在 pose 之前就丢掉。下限放到 0.0008（只挡退化小框），真正的把关交给 21 点闸门（bboxScore /
@@ -148,11 +163,18 @@ TWO_NAME = "J_blur_880x660_s85_120_rot.png"
 EDGES_TRUTH_NAME = "hand_two_edges_truth.json"
 REPORT = os.path.join(ROOT, ".dev", "hand_track_two_report.json")
 SEQ_FRAMES = 30
+# 启动立即捕获用例里「弱手」的对比度系数（缩放固定 0.4，见 htt_weak_two_hand）。三档实测
+# （.dev/hand_track_two_report.json 的 weakHandProbe）：0.55 → det 0.0569 / kpsScoreMean 0.2252（21 点闸门
+# 直接不过，测的就不是捕获快慢而是闸门本身）；0.75 → det 0.0666 / kps 0.3907；0.90 → det 0.0824 /
+# kps 0.3960。取 0.75：检测分数 0.0666 正好落在真机反馈的 0.05~0.07 区间（旧 0.07 准入门槛下永远建不起
+# track），21 点分数又高于 0.30，是「可捕但门槛卡死」的那一档。
+WEAK_HAND_CONTRAST = 0.75
 SEQ_MIN_TWO = 27                # 30 帧里至少 27 帧凑齐两只手
 SINGLE_SEQ_MIN_ONE = 27         # 单手 30 帧里至少 27 帧恰好 1 只手（且任何一帧都不许出现 2 只）
 # acceptance(a~e) 的硬阈值：a 单手 30 帧每帧 pose 均值 ≤1.3；b 双手 30 帧 ≥27 帧两只手、均值 ≤2.5；
 # c 第二只手第 10 帧出现，须在第 15 帧前捕获、之后 ≥25/30 帧两只手；d 遮挡 5 帧不 prune、结束 2 帧内
-# 恢复；e 单手 50 帧触发检测器 ≤15 次。
+# 恢复；e 单手 50 帧触发检测器 ≤18 次（上界由冷却算：DET_COOLDOWN=3 时 50 帧最多 ceil(50/3)=17 次，
+# 留 1 次给启动帧；旧值 15 是按冷却 5 推的，冷却改成 3 后算术上不可能达标）。
 ACC_SINGLE_30 = 30
 ACC_SINGLE_POSE_MEAN = 1.3
 ACC_TWO_30 = 30
@@ -167,7 +189,7 @@ ACC_OCC_LEN = 5
 ACC_OCC_FRAMES = 30
 ACC_OCC_RECOVER = 2             # 遮挡结束 2 帧内恢复两只手
 ACC_SINGLE_50 = 50
-ACC_SINGLE_DETECT_MAX = 15
+ACC_SINGLE_DETECT_MAX = 18      # 由冷却推导：ceil(50/3)+1（见上方注释），实测 16
 JITTER = ((0, 0), (3, 1), (-2, 2), (1, -3), (-3, -1), (2, 3), (-1, 1), (0, -2), (3, -3), (-2, 0))
 # —— 手性时序票决（真机反馈①：慢速移动时 unknown 成了常态）——
 VOTE_WINDOW = 7                 # 每个 track 的票窗帧数
@@ -194,26 +216,47 @@ def htt_iou(a, b):
     return inter / max(1e-9, hd2.box_area(a) + hd2.box_area(b) - inter)
 
 
+def htt_pregate_metrics(bbox, img_w, img_h, geom):
+    """廉价几何预筛的逐条判据（只报事实，不决定去留）。
+
+    三条判据：宽高比 ASPECT_RANGE 单独越界即拒（口径没变）；面积占比与最长边**同时越界才拒**。
+    为什么不是单条即拒：真机复跑的现实手框 maxSide 35~52px（画面短边 720 的 4.9%~7.2%），旧口径
+    「最长边 ≥ 短边 8%」单条就把真手拒了 60+ 次；而它们面积占比 0.0010~0.0030 是正常量级。单条越界
+    一律放行，交给 21 点闸门（kpsScoreMean ≥ 0.30 等硬条件不变）把关。
+    """
+    bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    need = min(img_w, img_h) * MIN_SIDE_FRAC
+    area_ratio = hd2.box_area(bbox) / float(max(1, img_w * img_h))
+    lo, hi = PREGATE_MIN_AREA, float(geom["max_area_ratio"])
+    aspect = (bw / bh) if bh > 0 else None
+    m = {"width": round(bw, 2), "height": round(bh, 2), "maxSide": round(max(bw, bh), 2),
+         "needSide": round(need, 2), "areaOverFrame": round(area_ratio, 6),
+         "aspect": None if aspect is None else round(aspect, 4),
+         "degenerate": bool(bw <= 1 or bh <= 1),
+         "sideBad": bool(bw > 1 and bh > 1 and max(bw, bh) < need),
+         "areaBad": bool(not lo <= area_ratio <= hi),
+         "aspectBad": bool(aspect is None or not ASPECT_RANGE[0] <= aspect <= ASPECT_RANGE[1])}
+    m["pass"] = not (m["degenerate"] or m["aspectBad"] or (m["sideBad"] and m["areaBad"]))
+    if m["degenerate"]:
+        m["reason"] = "degenerate: 空框"
+    elif m["aspectBad"]:
+        m["reason"] = ("aspect %.2f not in [%.1f,%.1f]"
+                       % (aspect or 0.0, ASPECT_RANGE[0], ASPECT_RANGE[1]))
+    elif not m["pass"]:
+        m["reason"] = ("areaOverFrame %.4f not in [%.4f,%.2f] 且 maxSide %.1f < 画面短边*%.2f (%.1f)"
+                       % (area_ratio, lo, hi, max(bw, bh), MIN_SIDE_FRAC, need))
+    else:
+        m["reason"] = None
+    return m
+
+
 def htt_pregate(bbox, img_w, img_h, geom):
-    """廉价几何预筛（不花 pose）：面积占比、宽高比、最长边占画面短边比例。返回丢弃原因或 None。
+    """廉价几何预筛（不花 pose）：返回丢弃原因串或 None；判据明细见 htt_pregate_metrics。
 
     面积下限用 PREGATE_MIN_AREA(0.0008) 而不是 config 的 min_area_ratio(0.005)：后者会把真机单手场景
     面积占比 0.0010~0.0030 的真手框在检测阶段就当假框丢掉。上限仍取 config 的 max_area_ratio。
     """
-    bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    if bw <= 1 or bh <= 1:
-        return "degenerate: 空框"
-    area_ratio = hd2.box_area(bbox) / float(max(1, img_w * img_h))
-    lo, hi = PREGATE_MIN_AREA, float(geom["max_area_ratio"])
-    if not lo <= area_ratio <= hi:
-        return "areaOverFrame %.4f not in [%.4f,%.2f]" % (area_ratio, lo, hi)
-    aspect = bw / bh
-    if not ASPECT_RANGE[0] <= aspect <= ASPECT_RANGE[1]:
-        return "aspect %.2f not in [%.1f,%.1f]" % (aspect, ASPECT_RANGE[0], ASPECT_RANGE[1])
-    need = min(img_w, img_h) * MIN_SIDE_FRAC
-    if max(bw, bh) < need:
-        return "maxSide %.1f < 画面短边*%.2f (%.1f)" % (max(bw, bh), MIN_SIDE_FRAC, need)
-    return None
+    return htt_pregate_metrics(bbox, img_w, img_h, geom)["reason"]
 
 
 def htt_kps_bbox(kps, img_w, img_h, grow=BBOX_GROW):
@@ -342,7 +385,12 @@ def htt_empty_stats():
     return {"rows": 0, "scoreMax": 0.0, "det_ms": 0.0, "scoreThr": SPAWN_SCORE_THR, "pool": 0,
             "linked": 0, "fresh": 0, "verified": 0, "spawned": 0, "dedupePre": 0, "dedupePost": 0,
             "pose_ms": 0.0, "areaTruncated": 0, "capDropped": [], "spawnRejected": {},
-            "evicted": []}
+            "pregate": htt_empty_pregate(), "poseGate": [], "evicted": []}
+
+
+def htt_empty_pregate():
+    """几何预筛计数桶的同形空值（side / area 各自命中次数 + 同时越界真正被拒的次数）。"""
+    return {"side": 0, "area": 0, "aspect": 0, "bothRejected": 0, "scored": 0}
 
 
 def htt_relocalize_window(bbox, img_w, img_h, pad=RELOCALIZE_PAD):
@@ -459,10 +507,13 @@ def htt_stub_det(boxes, scores):
     return _Stub()
 
 
-def htt_pose_record(pose, img, bbox, thr, geom, track_id=None):
-    """bbox 外扩 TRACK_PAD 裁剪 → pose → 21 点 → 闸门 + 手性（口径同 hand_detect_two.hand_record）。"""
+def htt_pose_record(pose, img, bbox, thr, geom, track_id=None, pad=TRACK_PAD):
+    """bbox 外扩 pad 裁剪 → pose → 21 点 → 闸门 + 手性（口径同 hand_detect_two.hand_record）。
+
+    pad 缺省是跟踪口径 TRACK_PAD(1.3)；检测器新候选验证传 CAND_PAD(1.6)。
+    """
     t0 = time.perf_counter()
-    crop, rect = hd2.crop_square(img, bbox, TRACK_PAD)
+    crop, rect = hd2.crop_square(img, bbox, pad)
     kps = pose.infer(crop)
     pose_ms = (time.perf_counter() - t0) * 1000.0
     return htt_pose_record_kps(img, np.asarray(kps), bbox, rect, thr, geom, track_id, pose_ms)
@@ -602,7 +653,8 @@ class HttTracker:
                          "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {}, "evictedStale": 0,
                          "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0,
                          "relocalizeAttempt": 0, "relocalizeOk": 0, "fullDetectFrames": 0,
-                         "batchForwards": 0, "batchPoses": 0,
+                         "batchForwards": 0, "batchPoses": 0, "startupDetectFrames": 0,
+                         "poseGateCands": 0, "pregate": htt_empty_pregate(),
                          "trackCount": {}, "secondMissReasons": {}}
 
     def _reject(self, why, bucket):
@@ -665,19 +717,28 @@ class HttTracker:
         local, meta = self.det.detect(img, "full")
         cands = hd2.nms(local)                      # nms 保序（det.detect 已按分数降序）
         pool, diag = [], []
+        pre = htt_empty_pregate()
         for i, c in enumerate(cands):
             c = dict(c, rank=i, clipped=hd2.clip_flags(c["bbox"], (0, 0, w, h), w, h))
             if c["score"] < thr:
                 c["stage"], c["dropReason"] = "score", "score %.4f < %.2f" % (c["score"], thr)
                 self._reject("score", rej)
             else:
-                bad = htt_pregate(c["bbox"], w, h, self.geom)
-                if bad:
-                    c["stage"], c["dropReason"] = "pregate", bad
-                    self._reject("pregate", rej)
-                else:
+                pre["scored"] += 1
+                m = htt_pregate_metrics(c["bbox"], w, h, self.geom)
+                pre["side"] += 1 if m["sideBad"] else 0
+                pre["area"] += 1 if m["areaBad"] else 0
+                pre["aspect"] += 1 if m["aspectBad"] else 0
+                c["pregate"] = m
+                if m["pass"]:
                     pool.append(c)
+                else:
+                    pre["bothRejected"] += 1 if (m["sideBad"] and m["areaBad"]) else 0
+                    c["stage"], c["dropReason"] = "pregate", m["reason"]
+                    self._reject("pregate", rej)
             diag.append(c)
+        for key in ("side", "area", "aspect", "bothRejected", "scored"):
+            self.counters["pregate"][key] = self.counters["pregate"].get(key, 0) + pre[key]
         self.counters["spawnAttempt"] += len(pool)
         # 接受前抑制：同一只手的嵌套/重叠框只留面积大的（省掉小框那次 pose）
         pool, pre_dropped = htt_dedupe(pool)
@@ -719,7 +780,8 @@ class HttTracker:
                  "scoreThr": thr, "pool": len(pool), "linked": linked, "fresh": len(fresh),
                  "verified": 0, "spawned": 0, "dedupePre": len(pre_dropped), "dedupePost": 0,
                  "pose_ms": 0.0,                      # 候选验证花掉的 pose 耗时，记进 frame() 的 pose_ms
-                 "areaTruncated": max(0, len(fresh) - CAND_VERIFY_MAX), "capDropped": []}
+                 "areaTruncated": max(0, len(fresh) - CAND_VERIFY_MAX), "capDropped": [],
+                 "pregate": pre, "poseGate": []}
         for c in fresh[CAND_VERIFY_MAX:]:
             c["stage"] = "area_trunc"
             c["dropReason"] = "面积降序第 %d 名之后（只验前 %d 个）" % (CAND_VERIFY_MAX, CAND_VERIFY_MAX)
@@ -747,7 +809,7 @@ class HttTracker:
                 c["stage"], c["dropReason"] = "full", "track 已满 %d 只" % MAX_TRACKS
                 self._reject("full", rej)
                 continue
-            rec = htt_pose_record(self.pose, img, c["bbox"], self.thr, self.cand_geom)
+            rec = htt_pose_record(self.pose, img, c["bbox"], self.thr, self.cand_geom, pad=CAND_PAD)
             poses += 1
             stats["verified"] += 1
             stats["pose_ms"] += rec["pose_ms"]
@@ -757,13 +819,33 @@ class HttTracker:
             c["verified"].update({"kpsBbox": kps_box, "candBbox": [round(float(v), 2) for v in c["bbox"]],
                                   "iouKpsCand": round(htt_iou(kps_box, c["bbox"]), 3),
                                   "areaKpsOverCand": round(hd2.box_area(kps_box)
-                                                           / max(1e-9, hd2.box_area(c["bbox"])), 3)})
+                                                           / max(1e-9, hd2.box_area(c["bbox"])), 3),
+                                  "cropPad": CAND_PAD, "cropRect": rec["cropRect"],
+                                  "candArea": round(hd2.box_area(c["bbox"]), 1),
+                                  "candAspect": round((c["bbox"][2] - c["bbox"][0])
+                                                      / max(1e-9, c["bbox"][3] - c["bbox"][1]), 3),
+                                  "areaOverFrame": rec["areaOverFrame"]})
             if rec["accepted"]:
                 c["stage"], c["dropReason"] = "verified", None
                 accepted.append((c, rec))
             else:
                 c["stage"], c["dropReason"] = "gate", rec["dropReason"]
                 self._reject("gate", rej)
+                # detected_but_pose_gate 的归因证据：候选框多大 / 多长、按 CAND_PAD 裁完再检测的分数多少。
+                # 裁剪过紧（手被切掉边缘）会让 kpsScoreMean 掉到 0.30 以下，这类候选的 cropRect 与 bbox 的
+                # 面积比会明显小于 CAND_PAD²，可与「框本身就歪」区分开。
+                stats["poseGate"].append(
+                    {"score": round(float(c["score"]), 4), "bbox": [round(float(v), 2) for v in c["bbox"]],
+                     "candArea": round(hd2.box_area(c["bbox"]), 1),
+                     "areaOverFrame": round(rec["areaOverFrame"], 6),
+                     "candAspect": round((c["bbox"][2] - c["bbox"][0])
+                                         / max(1e-9, c["bbox"][3] - c["bbox"][1]), 3),
+                     "cropPad": CAND_PAD, "cropRect": rec["cropRect"],
+                     "cropOverCand": round((rec["cropRect"][2] - rec["cropRect"][0]) ** 2
+                                           / max(1e-9, hd2.box_area(c["bbox"])), 3),
+                     "kpsScoreMean": rec["kpsScoreMean"], "kpsMin": rec["kpsMin"],
+                     "kpsStrong": rec["kpsStrong"], "dropReason": (rec["dropReason"] or "")[:140]})
+                self.counters["poseGateCands"] += 1
         # 接受后再去重一次：两次验证各自通过的两只「同一只手」只留面积大的那只。
         # 判据要连 21 点包围盒一起看：同一只手会同时出「紧手框」和「手+手臂的大框」，两者 bbox IoU 只有
         # 0.30 左右、包含度 0.35~0.67（bbox 判据挡不住），但 21 点包围盒 IoU 0.91~0.92、小框被大框包含
@@ -1011,8 +1093,11 @@ class HttTracker:
         lost = [t for t in self.tracks if t["misses"] == MISS_DETECT]
         gap = self.frame_idx - self.last_detect
         why = []
-        if not self.tracks:
-            why.append("无track(立即补捕)")
+        startup = not self.tracks
+        if startup:
+            # (a) 启动期（一个 track 都没有）**每帧都跑**：不受 DET_COOLDOWN / DET_PERIOD 限制，直到产出
+            # 第一个 track。真机复跑 frames_track_count={0:5} 的 5 帧空窗就是「启动时冷却还没到」的后果。
+            why.append("启动期无track(每帧检测)")
         if len(valid) < MAX_TRACKS and gap >= DET_COOLDOWN:
             why.append("有效track %d<%d(距上次检测 %d 帧≥冷却 %d)"
                        % (len(valid), MAX_TRACKS, gap, DET_COOLDOWN))
@@ -1022,6 +1107,8 @@ class HttTracker:
             why.append("丢失(track %s 连续丢 %d 帧)"
                        % (",".join("#%d" % t["id"] for t in lost), MISS_DETECT))
         detect_ran = bool(why)
+        if startup and detect_ran:
+            self.counters["startupDetectFrames"] += 1
         windows, dstats, reloc = [], None, {"attempt": 0, "ok": 0, "windows": []}
         if detect_ran:
             self.last_detect = self.frame_idx
@@ -1035,6 +1122,8 @@ class HttTracker:
                                 "det_ms": dstats["det_ms"], "rows": dstats["rows"],
                                 "scoreMax": dstats["scoreMax"], "scoreThr": dstats["scoreThr"],
                                 "poses": dstats["verified"], "pregate": dstats["pool"],
+                                "pregateMetrics": dstats["pregate"],
+                                "poseGate": dstats["poseGate"], "cropPad": CAND_PAD,
                                 "linked": dstats["linked"], "spawned": dstats["spawned"],
                                 "dedupePre": dstats["dedupePre"], "dedupePost": dstats["dedupePost"],
                                 "spawnRejected": dstats["spawnRejected"],
@@ -1272,6 +1361,12 @@ def htt_acc_run(det, pose, thr, geom, seq, tag):
             "relocalizeOk": sum(int(r.get("relocalize_ok") or 0) for r in recs),
             "poses": [r["posesUsed"] for r in recs],
             "posesMean": round(sum(r["posesUsed"] for r in recs) / float(len(recs)), 3),
+            "posesTrack": sum(int(r.get("posesTrack") or 0) for r in recs),
+            "posesCand": (sum(r["posesUsed"] for r in recs)
+                          - sum(int(r.get("posesTrack") or 0) for r in recs)),
+            "pregate": dict(tracker.counters["pregate"]),
+            "poseGateCands": tracker.counters["poseGateCands"],
+            "startupDetectFrames": tracker.counters["startupDetectFrames"],
             "framesWith2": sum(1 for r in recs if r["handCount"] == 2),
             "framesTrackCount": {k: counts[k] for k in sorted(counts)},
             "secondMissReasons": dict(sorted(tracker.counters["secondMissReasons"].items())),
@@ -1356,6 +1451,13 @@ def htt_acceptance(det, pose, thr, geom):
     cases["occlusion5f"]["ok"] = (survivor and not pruned_right and recover is not None
                                  and recover <= ACC_OCC_RECOVER)
     cases["single50Detect"]["ok"] = len(e["detectIdx"]) <= ACC_SINGLE_DETECT_MAX
+    # 每条用例都带预筛/pose 预算的分解，便于回看「因边长拒 / 因面积拒 / 候检验证花了多少 pose」。
+    for name, run in (("single30", a), ("two30", b), ("lateSecondHand", late),
+                      ("occlusion5f", occ), ("single50Detect", e)):
+        cases[name].update({"pregate": run["pregate"], "poseGateCands": run["poseGateCands"],
+                            "posesTrack": run["posesTrack"], "posesCand": run["posesCand"],
+                            "posesTotal": sum(run["poses"]),
+                            "startupDetectFrames": run["startupDetectFrames"]})
     agg_tc, agg_miss = {}, {}
     for run in (a, b, late, occ, e):
         for key, val in run["framesTrackCount"].items():
@@ -1413,6 +1515,145 @@ def htt_nested_dup_run(real_det, pose, thr, geom, base):
             "unitIouPair": {"kept": len(kept_iou)},
             "unitTwoRealHands": {"kept": len(kept_two), "expect": 2},
             "frames": [htt_track_view(r) for r in recs]}
+
+
+def htt_no_hand(base, truth_path=None):
+    """中性灰底、两只手都抹掉的无手画面（启动期用例的 warmup 帧用它，免得热身帧先建出 track）。"""
+    return htt_blank_hand(htt_blank_hand(base, "left", truth_path), "right", truth_path)
+
+
+def htt_weak_two_hand(base, truth_path, side="right", scale=0.4, contrast=0.55):
+    """双手都在、但 side 那只缩到 scale 倍并把对比度压到 contrast 倍后贴回原位中心。
+
+    真机反馈「刚开始识别不到左手」：弱手（远/暗/小）的检测分数与 21 点分数都更低，用它复现启动期
+    「画面里明明两只手、却只抓到一只」。缩放/减对比只作用于贴图，位置与居中口径保持不变。
+    """
+    with open(truth_path, "r", encoding="utf-8") as fh:
+        truth = json.load(fh)
+    rects = {t["side"]: [int(round(float(v))) for v in t["pasteRect"]] for t in truth["truths"]}
+    canvas = htt_no_hand(base, truth_path)
+    for s, rect in rects.items():
+        tile = np.array(base[rect[1]:rect[3], rect[0]:rect[2]], copy=True)
+        x, y = rect[0], rect[1]
+        if s == side:
+            th, tw = tile.shape[:2]
+            nw, nh = max(8, int(round(tw * scale))), max(8, int(round(th * scale)))
+            tile = np.asarray(Image.fromarray(tile).resize((nw, nh), Image.Resampling.BILINEAR))
+            mean = float(tile.reshape(-1, 3).mean())
+            tile = np.clip(mean + (tile.astype(np.float32) - mean) * float(contrast),
+                           0, 255).astype(np.uint8)
+            x, y = rect[0] + (tw - nw) // 2, rect[1] + (th - nh) // 2
+        hd2.paste(canvas, tile, int(x), int(y), feather=8)
+    return canvas
+
+
+def htt_weak_hand_probe(det, pose, thr, geom, truth_path,
+                        combos=((0.4, 0.55), (0.4, 0.75), (0.4, 0.90), (0.5, 0.75))):
+    """弱手构造成本核验：(scale, contrast) 各组合下弱手候选的检测分数与 21 点分数。
+
+    回答「缩到 0.4 倍 + 降对比度」到底弱到什么程度：21 点闸门（kpsScoreMean ≥ 0.30，红线不改）是唯一
+    的准入者，所以用例里的弱手必须仍在闸门可过的区间内，否则测的就不是「捕获快不快」而是闸门本身。
+    候选按中心位置挑右半幅（弱手贴回原位中心）里面积最大的那个。
+    """
+    base = htt_load(htt_fixture(EDGES_NAME))
+    cand_geom = dict(geom, min_area_ratio=PREGATE_MIN_AREA)
+    rows = []
+    for scale, contrast in combos:
+        img = htt_weak_two_hand(base, truth_path, "right", scale, contrast)
+        h, w = img.shape[:2]
+        cands = hd2.nms(det.detect(img, "weakProbe")[0])
+        best = None
+        for c in sorted(cands, key=lambda x: -hd2.box_area(x["bbox"])):
+            if (c["bbox"][0] + c["bbox"][2]) / 2.0 <= 0.5 * w:
+                continue                                    # 只看右半幅（弱手所在侧）
+            rec = htt_pose_record(pose, img, c["bbox"], thr, cand_geom, pad=CAND_PAD)
+            if best is None or rec["kpsScoreMean"] > best["kpsScoreMean"]:
+                best = {"score": round(float(c["score"]), 4),
+                        "bbox": [round(float(v), 2) for v in c["bbox"]],
+                        "maxSide": round(max(c["bbox"][2] - c["bbox"][0],
+                                             c["bbox"][3] - c["bbox"][1]), 1),
+                        "kpsScoreMean": rec["kpsScoreMean"], "kpsMin": rec["kpsMin"],
+                        "kpsStrong": rec["kpsStrong"], "accepted": rec["accepted"],
+                        "dropReason": (rec["dropReason"] or "")[:90]}
+        rows.append({"scale": scale, "contrast": contrast, "weakHand": best})
+    return {"combos": rows,
+            "gateKpsMeanMin": GATE_KPS_MEAN, "candPad": CAND_PAD,
+            "chosen": {"scale": 0.4, "contrast": WEAK_HAND_CONTRAST}}
+
+
+def htt_startup_case(det, pose, thr, geom, truth_path, scale=0.4, contrast=None):
+    """启动立即捕获用例：第 1 帧起画面里就有两只手（一只缩到 0.4 倍并降对比度）。
+
+    判定：3 帧内两只手都捕获，且其后 30 帧里 ≥27 帧保持两只手。warmup 帧喂无手画面（只为把会话首次
+    前向踢掉），所以第 1 帧真的是「启动期 0 track」起步，能暴露冷却/定期没到导致的空窗。
+    """
+    contrast = WEAK_HAND_CONTRAST if contrast is None else contrast
+    base = htt_load(htt_fixture(EDGES_NAME))
+    img = htt_weak_two_hand(base, truth_path, "right", scale, contrast)
+    blank = htt_no_hand(base, truth_path)
+    tracker = HttTracker(det, pose, thr, geom)
+    tracker.frame(blank, "startupWarmup")
+    rows = []
+    for i in range(SEQ_FRAMES + 3):
+        rec = tracker.frame(htt_seq_frame(img, i), "startup#%d" % (i + 1))
+        wins = rec["diagnostics"]["windows"]
+        rows.append({"i": i + 1, "handCount": rec["handCount"], "detect": rec["detectRan"],
+                     "detectWhy": rec["detectWhy"], "poses": rec["posesUsed"],
+                     "ids": [h["trackId"] for h in rec["handsFull"]],
+                     "scores": [round(float(h["det_score"]), 4) for h in rec["handsFull"]],
+                     "secondMiss": rec["secondTrackMissReason"],
+                     # 启动期前 6 帧留全候选轨迹（候选按面积降序、谁被 pose 验过、谁没过闸门）
+                     "cands": ([[round(float(c["score"]), 4), c.get("stage"),
+                                 (c.get("pregate") or {}).get("reason"),
+                                 (c.get("dropReason") or "")[:90]]
+                                for win in wins for c in win["cands"]] if i < 6 else None),
+                     "poseGate": ([g for win in wins for g in (win.get("poseGate") or [])]
+                                  if i < 6 else None)})
+    counts = [r["handCount"] for r in rows]
+    capture = next((r["i"] for r in rows if r["handCount"] == 2), None)
+    tail = counts[3:]
+    tail_two = sum(1 for n in tail if n == 2)
+    return {"frames": len(rows), "handCounts": counts,
+            "captureAt": capture, "captureDeadline": 3,
+            "captureWithin3": capture is not None and capture <= 3,
+            "tailFrames": len(tail), "tailTwoHands": tail_two, "tailMinTwo": SEQ_MIN_TWO,
+            "weakHand": {"side": "right", "scale": scale, "contrast": contrast},
+            "detectFrames": sum(1 for r in rows if r["detect"]),
+            "startupDetectFrames": tracker.counters["startupDetectFrames"],
+            "contactFrames": tracker.counters["trackCount"],
+            "secondMissReasons": dict(sorted(tracker.counters["secondMissReasons"].items())),
+            "pregate": dict(tracker.counters["pregate"]),
+            "poseGateCands": tracker.counters["poseGateCands"],
+            "rows": rows}
+
+
+def htt_pad_ab(det, pose, thr, geom, img, top=4):
+    """同一批真检测候选：裁剪外扩 1.3（旧口径）vs 1.6（新候选口径）的 21 点分数与闸门结论。
+
+    用来回答「detected_but_pose_gate 是不是裁剪过紧造成的」：同一候选两种裁剪下 kpsScoreMean 的差
+    就是裁剪本身带来的分数损失。pass = 1.6 没有丢掉 1.3 能过闸门的候选（新口径不引入回归）。
+    """
+    h, w = img.shape[:2]
+    cand_geom = dict(geom, min_area_ratio=PREGATE_MIN_AREA)
+    cands = hd2.nms(det.detect(img, "padAB")[0])
+    rows = []
+    for c in sorted(cands, key=lambda x: -hd2.box_area(x["bbox"]))[:top]:
+        row = {"score": round(float(c["score"]), 4),
+               "bbox": [round(float(v), 2) for v in c["bbox"]],
+               "candArea": round(hd2.box_area(c["bbox"]), 1),
+               "pregate": htt_pregate_metrics(c["bbox"], w, h, geom)}
+        for tag, pad in (("pad1_3", TRACK_PAD), ("pad1_6", CAND_PAD)):
+            rec = htt_pose_record(pose, img, c["bbox"], thr, cand_geom, pad=pad)
+            row[tag] = {"pad": pad, "cropRect": rec["cropRect"], "kpsScoreMean": rec["kpsScoreMean"],
+                        "kpsMin": rec["kpsMin"], "kpsStrong": rec["kpsStrong"],
+                        "accepted": rec["accepted"], "dropReason": (rec["dropReason"] or "")[:100]}
+        row["deltaScoreMean"] = round(row["pad1_6"]["kpsScoreMean"] - row["pad1_3"]["kpsScoreMean"], 4)
+        rows.append(row)
+    gained = [r for r in rows if r["pad1_6"]["accepted"] and not r["pad1_3"]["accepted"]]
+    lost = [r for r in rows if r["pad1_3"]["accepted"] and not r["pad1_6"]["accepted"]]
+    return {"candidates": len(rows), "gainedByPad16": len(gained), "lostByPad16": len(lost),
+            "deltaScoreMeanMedian": htt_median([r["deltaScoreMean"] for r in rows]),
+            "rows": rows, "pass": len(lost) == 0}
 
 
 def htt_with_relocalize(flag, fn):
@@ -1790,14 +2031,15 @@ def htt_camera_smoke(recs):
 def main():
     trt_register_dll()
     res = {"ok": False, "errors": [], "checks": {}, "design": {
-        "trackPad": TRACK_PAD, "bboxGrow": BBOX_GROW, "maxTracks": MAX_TRACKS,
+        "trackPad": TRACK_PAD, "candPad": CAND_PAD, "bboxGrow": BBOX_GROW, "maxTracks": MAX_TRACKS,
         "poseCapFrame": POSE_CAP_FRAME, "candVerifyMax": CAND_VERIFY_MAX, "detPeriod": DET_PERIOD,
-        "detCooldown": DET_COOLDOWN,
+        "detCooldown": DET_COOLDOWN, "startupEveryFrame": True,
         "missDetect": MISS_DETECT, "missKill": MISS_KILL, "iouLink": IOU_LINK,
         "dedupe": {"iou": IOU_DEDUPE, "containment": CONTAIN_DEDUPE},
         "pregate": {"areaMin": PREGATE_MIN_AREA, "aspectRange": list(ASPECT_RANGE),
                     "minSideFrac": MIN_SIDE_FRAC, "spawnScoreThr": SPAWN_SCORE_THR,
-                    "fullScoreThr": FULL_SCORE_THR, "kpsMeanMin": GATE_KPS_MEAN},
+                    "fullScoreThr": FULL_SCORE_THR, "kpsMeanMin": GATE_KPS_MEAN,
+                    "rejectRule": "面积占比与最长边同时越界才拒（宽高比单独越界即拒）"},
         "trackPoseGeom": {"minAreaRatio": 0.0, "maxAreaRatio": 1.0}}}
     try:
         t0 = time.perf_counter()
@@ -1863,6 +2105,9 @@ def main():
 
         # —— 本轮修复的离线验收（A 手性票决 / B 局部重定位）——
         truth_path = os.path.join(ROOT, ".dev", EDGES_TRUTH_NAME)
+        res["startupCapture"] = htt_startup_case(det, pose, thr, geom, truth_path)
+        res["weakHandProbe"] = htt_weak_hand_probe(det, pose, thr, geom, truth_path)
+        res["padAB"] = htt_pad_ab(det, pose, thr, geom, base)
         res["hnStability"] = htt_hn_stability_case(det, pose, thr, geom, two)
         res["hnUnknown"] = htt_hn_unknown_case(det, pose, thr, geom, two)
         res["hnSingle"] = htt_hn_single_frame_case(det, pose, thr, geom, single)
@@ -1923,6 +2168,9 @@ def main():
             "acc_late_second_hand": acc["lateSecondHand"]["ok"],
             "acc_occlusion_no_prune": acc["occlusion5f"]["ok"],
             "acc_single50_detectFrames": acc["single50Detect"]["ok"],
+            "startup_capture_within_3f": res["startupCapture"]["captureWithin3"],
+            "startup_keep_2hands_27of30": res["startupCapture"]["tailTwoHands"] >= SEQ_MIN_TWO,
+            "cand_pad_16_no_regression": res["padAB"]["pass"],
             "hn_stability_no_unknown": res["hnStability"]["pass"],
             "hn_unknown_after_low_streak": res["hnUnknown"]["pass"],
             "hn_single_frame_unchanged": res["hnSingle"]["pass"],
@@ -1995,6 +2243,15 @@ def main():
                      "panTwo": res.get("panTwo", {}).get("after"),
                      "detectRateAB": res.get("detectRateAB")},
            "poseCap": res.get("poseCap"), "cameraSmoke": res.get("cameraSmoke"),
+           "startupCapture": {k: (res.get("startupCapture") or {}).get(k) for k in
+                              ("frames", "captureAt", "captureWithin3", "tailTwoHands",
+                               "tailMinTwo", "handCounts", "detectFrames",
+                               "startupDetectFrames", "secondMissReasons", "pregate",
+                               "poseGateCands", "weakHand")},
+           "padAB": {k: (res.get("padAB") or {}).get(k) for k in
+                     ("candidates", "gainedByPad16", "lostByPad16", "deltaScoreMeanMedian",
+                      "pass")},
+           "weakHandProbe": res.get("weakHandProbe"),
            "report": os.path.relpath(REPORT, ROOT).replace("\\", "/")}
     out["single"]["frames"] = [(f["i"], f["handCount"], f["kpsStrong"]) for f in res["single"]["frames"]]
     out["two"]["frames"] = [(f["i"], f["handCount"], f["kpsStrong"]) for f in res["two"]["frames"]]
