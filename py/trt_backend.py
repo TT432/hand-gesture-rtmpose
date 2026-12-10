@@ -47,6 +47,10 @@ class TRTDynamicShape(TRTBackendMissing):
     """engine 含动态 shape（-1 维）：本会话按静态 shape 预分配显存，不做动态绑定。"""
 
 
+class TRTUnsupportedDtype(ValueError):
+    """engine 张量的 dtype 不在 _NP_DTYPE 映射里：宁可显式报错，也不回落 float32 按错尺寸分配显存。"""
+
+
 def trt_engine_path(backend):
     """"trt-fp16" → <项目根>/py/engines/end2end_fp16.engine；未知取值抛 ValueError。"""
     name = TRT_ENGINES.get(str(backend))
@@ -192,13 +196,30 @@ def _io_names(engine, trt):
     return out
 
 
+_NP_DTYPE = {
+    "float32": "float32", "fp32": "float32", "float": "float32",
+    "float16": "float16", "fp16": "float16", "half": "float16",
+    "int8": "int8", "int32": "int32", "int64": "int64",
+    "uint8": "uint8", "bool": "bool",
+}
+
+
 def _np_dtype(dtype):
+    """TRT dtype（`DataType.INT64` / `np.float16` / 裸名 `half`）→ numpy dtype 名字。
+
+    覆盖 float32/float16/int32/int64/uint8/int8/bool；**未知类型抛 TRTUnsupportedDtype**——旧版对
+    INT64 静默回落 float32，会让 cudaMalloc 只分配一半显存（8 字节值塞进 4 字节缓冲）。
+    """
     s = str(dtype).lower()
-    for key, val in (("float16", "float16"), ("half", "float16"), ("int8", "int8"),
-                     ("int32", "int32"), ("bool", "bool"), ("uint8", "uint8")):
-        if key in s:
-            return val
-    return "float32"
+    for prefix in ("datatype.", "numpy.", "np.", "torch."):
+        s = s.replace(prefix, "")
+    s = s.strip().strip("'_ ")
+    name = _NP_DTYPE.get(s)
+    if name is None:
+        raise TRTUnsupportedDtype(
+            "不支持的 engine tensor dtype %r（已支持：%s）"
+            % (dtype, "/".join(sorted(set(_NP_DTYPE.values())))))
+    return name
 
 
 class TRTSession:
@@ -342,11 +363,34 @@ class TRTSession:
         self._chk(self.cuda.cudaDeviceSynchronize(), "cudaDeviceSynchronize")   # 同步后停表
         return outs
 
-    def run(self, output_names, feed):                     # noqa: ARG002 - 与 ort 签名对齐
-        """InferenceSession.run 的等价物：feed 只取第一个输入张量。"""
+    def _resolve_outputs(self, output_names):
+        """把 run() 的 output_names 解析成 self.outs 下标表：None = 引擎输出顺序。
+
+        名字未知（不在本会话输出里，例如把输入名当输出）或数量与引擎输出数不符 → ValueError；
+        名字合法但顺序不同 → 按请求顺序重排下标（旧版直接忽略 output_names，永远返回引擎顺序）。
+        """
+        order = list(self.outs)
+        if output_names is None:
+            return list(range(len(order)))
+        req = [str(n) for n in output_names] if isinstance(output_names, (list, tuple)) \
+            else [str(output_names)]
+        known = {i["name"] for i in order}
+        unknown = [n for n in req if n not in known]
+        if unknown:
+            raise ValueError("未知的输出名 %s：本会话输出只有 %s"
+                             % (unknown, [i["name"] for i in order]))
+        if len(req) != len(order):
+            raise ValueError("输出名数量不符：请求 %d 个 %s，引擎有 %d 个 %s"
+                             % (len(req), req, len(order), [i["name"] for i in order]))
+        pos = {i["name"]: k for k, i in enumerate(order)}
+        return [pos[n] for n in req]
+
+    def run(self, output_names, feed):
+        """InferenceSession.run 等价物：feed 只取第一个输入张量，返回顺序遵循 output_names。"""
         if not isinstance(feed, dict) or not feed:
             raise ValueError("feed 必须是非空 dict({input_name: ndarray})")
-        return self.forward(next(iter(feed.values())))
+        outs = self.forward(next(iter(feed.values())))
+        return [outs[i] for i in self._resolve_outputs(output_names)]
 
     def get_providers(self):
         return ["TensorRTExecutionProvider"]

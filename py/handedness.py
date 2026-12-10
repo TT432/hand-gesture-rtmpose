@@ -17,7 +17,10 @@ IMG_DEFAULT = os.path.join(ROOT, "py", "fixtures", "hand.png")   # 仓库内夹�
 
 WRIST, THUMB_CMC = 0, 1
 MCP_INDEX, MCP_MIDDLE, MCP_PINKY = 5, 9, 17
-MIN_SCORE = 0.3
+# 真正参与判据的 5 点：叉积用 0/1/9，二次确认用 5/17。这 5 点任一分数过低时叉积方向没有意义
+# （低分点等价于随机像素坐标），必须先验门槛把它们拦掉，否则会给出高 confidence 的假手性。
+CAST_POINTS = (WRIST, THUMB_CMC, MCP_INDEX, MCP_MIDDLE, MCP_PINKY)
+MIN_SCORE = 0.3              # 这 5 点的最低峰值分数（= py/config.json 的 kps_min_score，无 finger_kps_min 键）
 LEN_RATIO = (0.25, 1.30)     # |v2|/|v1| 合理区间：拇指根到腕 / 腕到中指根
 SIN_GATE = 0.15              # 低于此夹角视为无信息
 
@@ -45,8 +48,12 @@ def hn_lateral(vec, axis_unit):
     return vec[0] * perp[0] + vec[1] * perp[1]
 
 
-def hn_compute_handedness(kps):
-    """返回 left|right|unknown + 0..1 置信度 + 全部中间量。"""
+def hn_compute_handedness(kps, kps_min=MIN_SCORE):
+    """返回 left|right|unknown + 0..1 置信度 + 全部中间量。
+
+    kps_min：参与判据的 5 点（CAST_POINTS）最低分数门槛，缺省 = MIN_SCORE(0.30)，
+    传 None 关闭门槛（自检里做「与原行为一致」的对照）；任一关键点低于门槛即 unknown/conf=0。
+    """
     out = {"label": "unknown", "confidence": 0.0, "cross": None, "sinTheta": None,
            "thumbLenOverPalm": None, "lateral": {}, "agreeSecondary": None,
            "reason": None}
@@ -55,6 +62,19 @@ def hn_compute_handedness(kps):
         return out
     strong = sum(1 for k in kps if float(k[2]) >= MIN_SCORE)
     out["strongPoints"] = strong
+    cast_scores = {i: round(float(kps[i][2]), 4) for i in CAST_POINTS}
+    out["castScores"] = cast_scores
+    out["kpsMin"] = kps_min
+    if kps_min is not None:
+        low = sorted((i for i in CAST_POINTS if cast_scores[i] < float(kps_min)),
+                     key=lambda i: cast_scores[i])
+        if low:                      # 低分关键点算出的叉积不可信：直接判 unknown，并注明是哪些点
+            out["label"] = "unknown"
+            out["confidence"] = 0.0
+            out["reason"] = "cast keypoint low score: %s < kps_min %.2f" % (
+                ", ".join("#%d=%.3f" % (i, cast_scores[i]) for i in low), float(kps_min))
+            out["lowCastPoints"] = low
+            return out
 
     w = hn_xy(kps, WRIST)
     v1 = hn_sub(hn_xy(kps, MCP_MIDDLE), w)      # 腕 → 中指 MCP

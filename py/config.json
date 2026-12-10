@@ -3,6 +3,6 @@
   "kps_min_score": 0.3,
   "min_area_ratio": 0.005,
   "max_area_ratio": 0.6,
-  "min_tip_spread": 0.45,
+  "min_tip_spread": 0.25,
   "weak_min_score": 0.3
 }

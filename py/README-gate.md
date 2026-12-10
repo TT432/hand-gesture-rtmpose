@@ -82,7 +82,9 @@ min 口径下 21 点坐标与改前逐字节相同；`camera_probe` 45 帧空场
 取证与逐条数值见 `_shots/fn-audit-report.md`（明细 `_shots/fn-audit.json`、`_shots/fn-gate-scan.json`）。
 
 - `py/detect_image.py`：`GATE_TIP_SPREAD_MIN` / `GATE_AREA_RANGE` 常量改为 `gate_config()` 从 `py/config.json` 读
-  `min_area_ratio 0.005` / `max_area_ratio 0.60` / `min_tip_spread 0.45` / `weak_min_score 0.30`（缺省值 = 原常量）。
+  `min_area_ratio 0.005` / `max_area_ratio 0.60` / `min_tip_spread 0.25` / `weak_min_score 0.30`（缺省值 = 原常量）。
+  `min_tip_spread` 现由 `gate_rules` 从 `gate_config()` 结果直接取值（0.45 是几何比值当硬门槛时代的遗留，
+  弱证据口径实测为 0.25；详见 `py/detect_image.py` 的 `GATE_GEOM_DEFAULT` 注释）。
 - `gate_verdict()`：几何闸门（链长/间距/面积）任一不过仍丢弃；只有「仅分数不过」且 `bboxScore ≥ weak_min_score`
   的手保留并标 `weak=True`（`track.detect` 返回 `weak`，弱手不喂 ROI）；`app.step` 对该手五指 `certain=False`（fold 判据未改）。
 - 两张 0 检出图的结论：`sunglasses` 是墨镜图标、图中无手（框宽 0、面积 0.00%、指尖距 0.0274 掌尺度）→ 正确拒识；

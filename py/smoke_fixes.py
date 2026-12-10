@@ -9,6 +9,15 @@ b5 僵尸 track：track 本帧 pose 刚失败、misses 恰好到 MISS_KILL，检
    必须不被关联吞掉，本帧能建出新 track。
 b6 槽位占用：1 个健康 track + 1 个重复大框候选 + 1 只真第二只手 → 最终接受 2 只，重复框走 dedupe_post。
 b7 计数与计时：posesUsed>0 时 pose_ms>0（旧版纯候检验证的帧 pose_ms=0.0）；counters["dedupePost"] 非零。
+c1 弱证据读配置：py/config.json 的 min_tip_spread 真正生效（旧版硬编码 GATE_WEAK_TIP_SPREAD 常量）：
+   kpsScoreMean=0.40(<0.45 走弱证据) + tipSpreadOverPalm=0.30，阈值 0.35 → DROP、0.20 → PASS；
+   再用无覆盖的判定证明默认吃的是 config 的 0.25（0.24 越界 → DROP）。
+c2 色域：di.di_rgb_to_bgr 把 RGB(200,100,50) 换成 BGR(50,100,200)（旧版把 PIL 的 RGB 直接喂 rtmlib），
+   并与 cv2.cvtColor 交叉核对；源码级确认 run_rtmlib 的调用点已换色域。
+c3 dtype：trt_backend._np_dtype 覆盖 float32/float16/int32/int64/uint8/int8/bool（含 DataType.* 写法），
+   未知类型抛 TRTUnsupportedDtype（旧版 INT64 静默回落 float32 → 显存只分配一半）。
+c4 输出顺序：TRTSession.run(output_names) 按请求顺序返回、未知名字/数量不符抛 ValueError（假 session，无 GPU）。
+c5 手性置信度门槛：5 个判据点分数压到 0.1 → unknown/conf 0.0 并注明原因；夹具 → 与无门槛结果一致。
 临时目录落 .dev/smoke_fixes/（不入库），跑完删除；不碰 py/models、py/engines、py/config.json。
 """
 import json
@@ -27,6 +36,8 @@ import detect_image as di                                # noqa: E402
 import fetch_model as fm                                 # noqa: E402
 import hand_detect_two as hd2                            # noqa: E402
 import hand_track_two as htt                             # noqa: E402
+import handedness as hn                                  # noqa: E402
+import trt_backend as tb                                 # noqa: E402
 from trt_backend import trt_register_dll                  # noqa: E402
 
 SFX_DEV = os.path.join(ROOT, ".dev", "smoke_fixes")
@@ -266,6 +277,149 @@ def sfx_case_paths():
                      and "os.makedirs(os.path.dirname(CTHC_REPORT)" in src_cam)}
 
 
+def sfx_case_gate_cfg():
+    """c1：弱证据分支真读 config 的 min_tip_spread；覆盖只走 overrides，不动 py/config.json 文件。"""
+    geom = di.gate_config()
+    m = {"bbox": [0.0, 0.0, 200.0, 200.0], "bboxScore": 0.50, "kpsScoreMean": 0.40,
+         "kpsScoreMin": 0.50, "kpsInsideMargin": True, "kpsOutMarginIdx": [],
+         "areaOverFrame": 0.10, "chainOverPalm": 0.80, "tipSpreadOverPalm": 0.30}
+
+    def verdict(tip=None, spread=None):
+        mm = dict(m, tipSpreadOverPalm=spread) if spread is not None else dict(m)
+        ov = None if tip is None else {"min_tip_spread": tip}
+        v = di.gate_verdict(mm, 0.485, 0.30, overrides=ov)
+        return {"threshold": tip if tip is not None else geom["min_tip_spread"],
+                "spread": mm["tipSpreadOverPalm"], "drop": bool(v["drop"]),
+                "weak": bool(v["weak"]), "weakRules": list(v["weakRules"]),
+                "detail": v["bad"]}
+
+    strict, loose = verdict(0.35), verdict(0.20)          # 同一组指标，只换阈值
+    by_file = verdict(spread=0.30)                        # 无覆盖 → 吃 config（0.25）
+    by_file_edge = verdict(spread=0.24)                   # 恰好低于 config 值 → 必须 DROP
+    return {"configValue": geom["min_tip_spread"], "metrics": {"kpsScoreMean": 0.40,
+            "tipSpreadOverPalm": 0.30}, "strict_0_35": strict, "loose_0_20": loose,
+            "default_0_25_spread0_30": by_file, "default_0_25_spread0_24": by_file_edge,
+            "pass": (geom["min_tip_spread"] == 0.25
+                     and strict["drop"] and strict["weakRules"] == ["tipSpreadOverPalm"]
+                     and not loose["drop"] and loose["weakRules"] == []
+                     and not by_file["drop"] and by_file_edge["drop"]
+                     and by_file_edge["weakRules"] == ["tipSpreadOverPalm"]
+                     and "0.35" in " ".join(strict["detail"])
+                     and "0.25" in " ".join(by_file_edge["detail"]))}
+
+
+def sfx_case_rgb_bgr():
+    """c2：PIL 读出的 RGB → rtmlib 期望的 BGR（旧版把 RGB 直接当 BGR 送进 run_rtmlib）。"""
+    import inspect
+
+    solid = np.dstack([np.full((4, 4), 200, "uint8"), np.full((4, 4), 100, "uint8"),
+                       np.full((4, 4), 50, "uint8")])     # RGB 纯色：R=200 G=100 B=50
+    bgr = di.di_rgb_to_bgr(solid)
+    import cv2
+
+    cv2_bgr = cv2.cvtColor(solid, cv2.COLOR_RGB2BGR)
+    gray = di.di_rgb_to_bgr(np.full((3, 3), 7, dtype="uint8"))
+    src = inspect.getsource(di.main)
+    return {"rgbPixel": [int(v) for v in solid[0, 0]], "bgrPixel": [int(v) for v in bgr[0, 0]],
+            "cv2Pixel": [int(v) for v in cv2_bgr[0, 0]],
+            "dtype": str(bgr.dtype), "shape": list(bgr.shape), "grayShape": list(gray.shape),
+            "callsiteConverts": "run_rtmlib(di_rgb_to_bgr(img))" in src,
+            "pass": ([int(v) for v in bgr[0, 0]] == [50, 100, 200]
+                     and np.array_equal(bgr, cv2_bgr) and str(bgr.dtype) == "uint8"
+                     and list(gray.shape) == [3, 3, 3]
+                     and "run_rtmlib(di_rgb_to_bgr(img))" in src)}
+
+
+def sfx_case_dtype():
+    """c3：_np_dtype 覆盖 TRT 全部常见 dtype；未知类型必须抛异常（旧版回落 float32）。"""
+    cases = [("float32", 4), ("DataType.FLOAT", 4), ("np.float32", 4),
+             ("float16", 2), ("DataType.HALF", 2), ("half", 2),
+             ("int8", 1), ("int32", 4), ("DataType.INT32", 4),
+             ("int64", 8), ("DataType.INT64", 8), ("uint8", 1), ("DataType.UINT8", 1),
+             ("bool", 1), ("DataType.BOOL", 1)]
+    rows, bad = [], []
+    for name, want in cases:
+        got_name = tb._np_dtype(name)
+        got = int(np.dtype(got_name).itemsize)
+        rows.append({"dtype": name, "np": got_name, "bytes": got, "want": want})
+        if got != want:
+            bad.append(name)
+    unknown = {}
+    for name in ("float64", "bfloat16", "DataType.LOL"):
+        try:
+            tb._np_dtype(name)
+            unknown[name] = None
+        except tb.TRTUnsupportedDtype as exc:
+            unknown[name] = "TRTUnsupportedDtype: " + str(exc)[:70]
+        except Exception as exc:                         # noqa: BLE001 - 类型必须如实上报
+            unknown[name] = "%s: %s" % (type(exc).__name__, exc)
+    return {"rows": rows, "unknown": unknown, "badBytes": bad,
+            "pass": (not bad and rows[9]["bytes"] == 8
+                     and all(str(v).startswith("TRTUnsupportedDtype") for v in unknown.values()))}
+
+
+def sfx_case_out_order():
+    """c4：run(output_names) 按请求顺序返回；未知名字/数量不符抛 ValueError（假 session，无 GPU 前向）。"""
+    held = object.__new__(tb.TRTSession)
+    held.engine_path, held._closed = "<fake>", False
+    inp = {"name": "input", "dtype": "float32", "count": 2}
+    x, y = {"name": "simcc_x"}, {"name": "simcc_y"}
+    held.inp, held.outs = inp, [x, y]
+    held.by_name = {"input": inp, "simcc_x": x, "simcc_y": y}
+    held.output_names = ["simcc_x", "simcc_y"]
+    held.forward = lambda tensor: [np.full((1, 2), 1.0, "float32"),
+                                   np.full((1, 2), 2.0, "float32")]
+    feed = {"input": np.zeros((2,), "float32")}
+
+    def call(names):
+        try:
+            return [round(float(o.ravel()[0]), 3) for o in held.run(names, feed)], None
+        except Exception as exc:                         # noqa: BLE001 - 原文上报
+            return None, "%s: %s" % (type(exc).__name__, str(exc)[:90])
+
+    order, order_err = call(["simcc_y", "simcc_x"])
+    base, base_err = call(None)
+    unknown, unknown_err = call(["simcc_x", "nope"])
+    short, short_err = call(["simcc_x"])
+    as_input, as_input_err = call(["input", "simcc_y"])
+    return {"requestedYx": order, "defaultNone": base, "unknownName": [unknown, unknown_err],
+            "countMismatch": [short, short_err], "inputAsOutput": [as_input, as_input_err],
+            "pass": (order == [2.0, 1.0] and order_err is None
+                     and base == [1.0, 2.0] and base_err is None
+                     and unknown is None and (unknown_err or "").startswith("ValueError")
+                     and short is None and (short_err or "").startswith("ValueError")
+                     and as_input is None and (as_input_err or "").startswith("ValueError"))}
+
+
+def sfx_case_handedness(pose, thr, geom, img, box):
+    """c5：手性置信度门槛——判据 5 点低分必须 unknown，正常夹具仍与无门槛结果完全一致。"""
+    rec = htt.htt_pose_record(pose, img, box, thr, dict(geom, min_area_ratio=htt.PREGATE_MIN_AREA))
+    pts = [list(p) for p in rec["kps21"]]
+    legacy = hn.hn_compute_handedness(pts, kps_min=None)     # 原行为：无门槛
+    gated = hn.hn_compute_handedness(pts)                    # 新行为：0.30 门槛
+    low = [list(p) for p in pts]
+    for i in hn.CAST_POINTS:
+        low[i][2] = 0.1
+    low_res = hn.hn_compute_handedness(low)
+    lowered = hn.hn_compute_handedness(low, kps_min=0.05)    # 阈值可覆盖 → 重新放行
+    pick = ("label", "confidence", "reason", "cross", "sinTheta", "lowCastPoints")
+
+    def cut(d):
+        return {k: d.get(k) for k in pick}
+
+    return {"castScores": gated.get("castScores"), "legacy": cut(legacy), "gated": cut(gated),
+            "lowScores": cut(low_res), "lowScoresOverride0_05": cut(lowered),
+            "poseAccepted": rec["accepted"], "kpsScoreMean": rec["kpsScoreMean"],
+            "pass": (legacy["label"] in ("left", "right")
+                     and gated["label"] == legacy["label"]
+                     and gated["confidence"] == legacy["confidence"]
+                     and low_res["label"] == "unknown" and low_res["confidence"] == 0.0
+                     and low_res["lowCastPoints"] == list(hn.CAST_POINTS)
+                     and "low score" in (low_res["reason"] or "")
+                     and lowered["label"] == legacy["label"]
+                     and lowered["confidence"] == legacy["confidence"])}
+
+
 def sfx_boxes(det, img):
     """从仓库双手夹具上取两只真手框（按面积降序）。"""
     local, _meta = det.detect(img, "full")
@@ -290,6 +444,12 @@ def main():
         res["cases"]["a1_cache"] = sfx_case_cache()
         res["cases"]["a3_diag_contract"] = sfx_case_diag(det, pose, thr, geom, img)
         res["cases"]["a4_paths"] = sfx_case_paths()
+        res["cases"]["c1_gate_cfg"] = sfx_case_gate_cfg()
+        res["cases"]["c2_rgb_bgr"] = sfx_case_rgb_bgr()
+        res["cases"]["c3_np_dtype"] = sfx_case_dtype()
+        res["cases"]["c4_out_order"] = sfx_case_out_order()
+        if len(boxes) >= 1:
+            res["cases"]["c5_handedness"] = sfx_case_handedness(pose, thr, geom, img, boxes[0])
         if len(boxes) >= 2:
             res["cases"]["b5_zombie"] = sfx_case_zombie(pose, thr, geom, img, boxes[0])
             res["cases"]["b6_slots"] = sfx_case_slots(pose, thr, geom, img, boxes[0], boxes[1])

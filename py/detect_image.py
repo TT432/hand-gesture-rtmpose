@@ -181,6 +181,28 @@ def run_onnx(img_rgb, model_path):
     return kps, meta
 
 
+def di_rgb_to_bgr(img_rgb):
+    """PIL 读出的 RGB uint8 图 → rtmlib / OpenCV 期望的 BGR（通道序 0=B 1=G 2=R）。
+
+    cv2 可用就走 cvtColor（与 rtmlib 内部同一实现），否则用等价的切片反转；
+    灰度图按三通道复制，避免把 (H,W) 数组当 (H,W,3) 误当 BGR1 通道图送进模型。
+    """
+    import numpy as np
+
+    arr = np.asarray(img_rgb)
+    if arr.ndim == 2:
+        return np.repeat(arr[:, :, None], 3, axis=2)
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        return np.repeat(arr, 3, axis=2)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ValueError("期望 HxWx3 图像，收到 shape %s" % (list(arr.shape),))
+    try:
+        import cv2
+    except ImportError:
+        return np.ascontiguousarray(arr[:, :, :3][:, :, ::-1])
+    return cv2.cvtColor(np.ascontiguousarray(arr[:, :, :3]), cv2.COLOR_RGB2BGR)
+
+
 def run_rtmlib(img_bgr):
     from rtmlib import RTMPose  # type: ignore
 
@@ -260,16 +282,18 @@ GATE_KPS_MEAN_MIN = 0.30         # 硬条件：21 点峰值均值（同 hand_det
 GATE_FRAME_MARGIN = 0.05
 GATE_WEAK_GEO_SCORE = 0.45       # 低于它才让几何比值参与否决
 GATE_WEAK_CHAIN_RANGE = (0.25, 1.60)   # 弱证据：中指链长 / 掌尺度
-GATE_WEAK_TIP_SPREAD = 0.25            # 弱证据：指尖最大间距 / 掌尺度
-# 几何 / 弱手阈值改为 py/config.json 驱动（数值不改，缺省值 = 原常量）：
+GATE_WEAK_TIP_SPREAD = 0.25            # 弱证据缺省：指尖最大间距 / 掌尺度（config.min_tip_spread 覆盖它）
+# 几何 / 弱手阈值改为 py/config.json 驱动（缺省值 = 原常量）：
 #   min_area_ratio 0.005 / max_area_ratio 0.60：真手 6.46%(33) ~ 34.53%(1402)，空场景帧 2.25%，
 #     sunglasses 0.0%（21 点共线成一条竖线、宽度 0）→ 下限只用于挡退化框，不抬高。
 #   weak_min_score 0.30：空场景两次各 45 帧里，几何合格帧的 bboxScore 上限 0.2421 / 0.182
 #     （全帧上限 0.3039 那帧几何不过，被硬闸门挡掉），真手裁剪 0.3778 / 正样本 0.5082 → 0.30 落在这段空档。
-#   min_tip_spread 0.45：仍保留在 config 里可读，但弱证据路径改用 GATE_WEAK_TIP_SPREAD(0.25)——
-#     实测正样本张开手 0.8996、平面内握拳 0.4408、透视握拳 0.5457，0.45 会把两种握拳误杀。
+#   min_tip_spread 0.25：**弱证据分支真正读这个键**（gate_rules 用 g["min_tip_spread"]，不再是硬编码）。
+#     值由旧口径 0.45 改为 0.25：0.45 是「几何比值当硬门槛」时代的遗留，实测正样本张开手 0.8996、
+#     平面内握拳 0.4408、透视握拳 0.5457，0.45 会把两种握拳当幻觉手误杀；现在它只在
+#     kpsScoreMean < GATE_WEAK_GEO_SCORE(0.45) 的低置信分支参与否决，0.25 才是这条分支的实测口径。
 GATE_GEOM_DEFAULT = {"min_area_ratio": 0.005, "max_area_ratio": 0.60,
-                     "min_tip_spread": 0.45, "weak_min_score": 0.30}
+                     "min_tip_spread": GATE_WEAK_TIP_SPREAD, "weak_min_score": 0.30}
 GATE_SOFT_RULES = ("bboxScore", "kpsScoreMin")   # 只挡分数的软闸门；其余规则都是硬条件或弱证据
 GATE_RULE_NAMES = ("bboxScore", "kpsScoreMin", "kpsScoreMean", "kpsOutsideFrame",
                    "areaOverFrame", "chainOverPalm", "tipSpreadOverPalm")
@@ -347,10 +371,10 @@ def gate_rules(m, min_score, kps_min, geom=None, overrides=None):
             hit("chainOverPalm", "weak",
                 "chainOverPalm %.4f not in [%.2f,%.2f]（低置信 %.4f < %.2f 才否决）"
                 % (m["chainOverPalm"], lo, hi, m["kpsScoreMean"], GATE_WEAK_GEO_SCORE))
-        if m["tipSpreadOverPalm"] < GATE_WEAK_TIP_SPREAD:
+        if m["tipSpreadOverPalm"] < float(g["min_tip_spread"]):
             hit("tipSpreadOverPalm", "weak",
                 "tipSpreadOverPalm %.4f < %.2f（低置信 %.4f < %.2f 才否决）"
-                % (m["tipSpreadOverPalm"], GATE_WEAK_TIP_SPREAD,
+                % (m["tipSpreadOverPalm"], float(g["min_tip_spread"]),
                    m["kpsScoreMean"], GATE_WEAK_GEO_SCORE))
     return hits
 
@@ -492,7 +516,8 @@ def main():
             result["providers"] = []
 
         try:
-            kps, meta = run_rtmlib(img)
+            # PIL 读的是 RGB，rtmlib/OpenCV 吃 BGR：这里必须先换色域再喂（旧版直接传 RGB → 通道错序）
+            kps, meta = run_rtmlib(di_rgb_to_bgr(img))
         except Exception as exc:  # noqa: BLE001 - rtmlib 缺失/失败即降级到 ONNX
             result["rtmlibError"] = type(exc).__name__ + ": " + str(exc)[:200]
             result["download"] = ensure_model()
