@@ -10,11 +10,14 @@
 TRTEngineMissing、DLL/cudart 缺失抛 TRTDllMissing、engine 含动态 shape（-1 维）抛 TRTDynamicShape，
 都是 RuntimeError 子类，异常文本里带具体路径与已探测目录，不做静默回落。
 close() 释放本会话的 CUDA 显存（幂等，__del__ 里安全调用）；关闭后再前向会明确报错。
-py/trt_bench.py 与本模块共用同一份实现（bench 只把 run() 换成 forward 计时）。
+显存/主机缓冲都在构造期一次分配（forward 期间零 cudaMalloc、零 np.empty），动态 batch 引擎用 batch=N
+绑定第 0 维；perf_enable() 打开后 forward 按 H2D/前向/D2H/同步分段计时并累计进 sess.perf（默认关，
+供 py/smoke_perf.py 分段测量）。py/trt_bench.py 与本模块共用同一份实现（bench 只把 run() 换成 forward 计时）。
 """
 import ctypes
 import glob
 import os
+import time
 
 import numpy as np
 
@@ -29,6 +32,14 @@ H2D, D2H = 1, 2                                          # cudaMemcpyKind
 _DLL = None                                              # 进程内只解析一次，句柄必须活到进程结束
 _DLL_DIR_HANDLES = []        # add_dll_directory 的返回值：句柄一旦被 GC，该目录注册立即撤销
 _DLL_DIRS_ADDED = set()      # 已注册目录（normcase）→ 重复调用不重复注册
+_PERF_ON = False             # 分段计时开关：默认关，py/smoke_perf.py 打开后才累计 sess.perf
+
+
+def perf_enable(on=True):
+    """开关 TRTSession 的分段计时（h2d/exec/d2h/sync 累计进 sess.perf），返回当前状态。"""
+    global _PERF_ON
+    _PERF_ON = bool(on)
+    return _PERF_ON
 
 
 class TRTBackendMissing(RuntimeError):
@@ -228,13 +239,25 @@ class TRTSession:
     input_name / input_dtype / input_shape / outputs_dtype 供调用方按输入元信息走同一套预处理；
     run(None, {input_name: ndarray}) 与 ort 一致返回 list[np.ndarray]（顺序即 outputs)；forward()
     是 run() 的单张量快捷方式（bench 计时用，同一份实现）。
+
+    显存与主机缓冲都是**构造期一次性分配、forward 期间零分配**：每个 io 张量各一次 cudaMalloc
+    （次数记在 mallocCalls），输出主机缓冲预分配后每帧复用（reuse_out=False 可回到旧的逐帧 np.empty
+    口径做 A/B）。因此返回的 np.ndarray 是会话内部缓冲的视图，**下次 forward 会覆盖**；需要跨帧保留
+    请自行 copy()。动态 batch 引擎用 batch=N 绑定第 0 维（-1），输出形状从 context 解析后按批分配。
     """
 
-    def __init__(self, engine_path, out_names=None, dll_dir=None):
+    def __init__(self, engine_path, out_names=None, dll_dir=None, batch=None, reuse_out=True):
         self._closed = False
         self.io, self.outs, self.by_name = [], [], {}
         self.inp = self.context = self.engine = self.runtime = None
         self.cuda = None
+        self.batch = None if batch is None else int(batch)
+        self.reuse_out = bool(reuse_out)
+        self.mallocCalls = 0                  # cudaMalloc 调用次数（构造期全部分配，forward 期间为 0）
+        self.hostAlloc = 0                    # 输出主机缓冲分配次数（复用后每帧 0）
+        self.perf = {"h2d_ms": 0.0, "exec_ms": 0.0, "d2h_ms": 0.0, "sync_ms": 0.0,
+                     "forwardCalls": 0, "h2dBytes": 0, "d2hBytes": 0, "hostAlloc": 0}
+        self._out_raw, self._out_f32 = [], []
         path = str(engine_path)
         if not os.path.isabs(path):
             path = os.path.join(ROOT, path)
@@ -253,20 +276,30 @@ class TRTSession:
             raise TRTEngineMissing("deserialize_cuda_engine 返回 None: %s" % path)
         self.context = self.engine.create_execution_context()
         self.io, self.by_name = [], {}
-        for name, shape, dt_str, is_in in _io_names(self.engine, self.trt):
+        raw_io = _io_names(self.engine, self.trt)
+        self.dynamic = any(int(d) < 0 for _n, shape, _t, _i in raw_io for d in shape)
+        # 动态 batch 引擎必须先 set_input_shape 绑定第 0 维，context 才能解析出输出形状，再据此分配显存
+        resolved = []
+        for name, shape, dt_str, is_in in raw_io:
+            dims = self._bind_dims(name, [int(d) for d in shape])
+            if is_in and any(int(d) < 0 for d in shape):
+                try:
+                    self.context.set_input_shape(name, tuple(dims))
+                except Exception as exc:                   # noqa: BLE001 - 绑定失败必须带名字原文
+                    raise TRTDynamicShape("set_input_shape(%s, %s) 失败：%s: %s"
+                                          % (name, dims, type(exc).__name__, exc)) from exc
+            resolved.append((name, dims, dt_str, is_in, [int(d) for d in shape]))
+        for name, dims, dt_str, is_in, raw_shape in resolved:
             dt = _np_dtype(dt_str)
-            dims = [int(d) for d in shape]
-            if any(d < 0 for d in dims):      # 动态 shape：按 -1 算字节数会得到负数
-                raise TRTDynamicShape(
-                    "engine 张量 %s 含动态 shape %s（-1 维）：本会话只支持静态 shape，"
-                    "请用静态引擎（py/trt_build.py 构建时固定输入尺寸）后重试，文件 %s"
-                    % (name, dims, path))
+            if not is_in and any(d < 0 for d in raw_shape):
+                dims = self._ctx_dims(name, dims)
             count = 1
             for d in dims:
                 count *= d
             item = {"name": name, "shape": dims, "dtype": dt, "count": count,
                     "nbytes": count * np.dtype(dt).itemsize, "isInput": is_in}
             ptr = ctypes.c_void_p()
+            self.mallocCalls += 1
             if self.cuda.cudaMalloc(ctypes.byref(ptr), ctypes.c_size_t(item["nbytes"])) != 0:
                 item["ptr"] = None
                 raise RuntimeError("cudaMalloc failed for " + name)
@@ -284,6 +317,11 @@ class TRTSession:
         self.output_names = [i["name"] for i in self.outs]
         self.outputs_dtype = [i["dtype"] for i in self.outs]
         self.outputs_shape = [list(i["shape"]) for i in self.outs]
+        # 输出主机缓冲：构造期一次分配、每帧复用（按 self.outs 的顺序，与 run() 返回顺序一致）
+        if self.reuse_out:
+            self._out_raw = [np.empty(i["count"], dtype=i["dtype"]) for i in self.outs]
+            self._out_f32 = [np.empty(i["shape"], dtype=np.float32) for i in self.outs]
+            self.hostAlloc += len(self.outs)
         self.version = self.trt.__version__
         for item in self.io:
             if hasattr(self.context, "set_tensor_address"):   # TRT 10+ tensor API
@@ -292,6 +330,34 @@ class TRTSession:
             else:                                             # 老 binding API：execute_v2 收指针表
                 self.ctx_api = "execute_v2(pointers)"
                 break
+
+    def _bind_dims(self, name, dims):
+        """engine 张量形状 → 具体形状：-1 维只允许出现在第 0 维（batch），用构造参数 batch 绑定。
+
+        batch=None（默认）时行为与改动前一致：动态 shape 一律抛 TRTDynamicShape，不静默猜尺寸。
+        """
+        if not any(d < 0 for d in dims):
+            return dims
+        if self.batch is None:
+            raise TRTDynamicShape(
+                "engine 张量 %s 含动态 shape %s（-1 维）：本会话只支持静态 shape，"
+                "请用静态引擎（py/trt_build.py 构建时固定输入尺寸）后重试，"
+                "或显式传 batch=N 绑定第 0 维，文件 %s" % (name, dims, self.engine_path))
+        bad = [i for i, d in enumerate(dims) if d < 0]
+        if bad != [0]:
+            raise TRTDynamicShape("动态维只允许出现在第 0 维（batch），张量 %s 的 shape %s 越界"
+                                  % (name, dims))
+        if self.batch <= 0:
+            raise TRTDynamicShape("batch 必须为正整数，收到 %r" % (self.batch,))
+        return [self.batch] + dims[1:]
+
+    def _ctx_dims(self, name, fallback):
+        """输出张量的动态维从 context 解析（set_input_shape 之后才有具体值）；解析不到就用 fallback。"""
+        try:
+            got = [int(d) for d in self.context.get_tensor_shape(name)]
+        except Exception:                                  # noqa: BLE001 - 老 API/未绑定即回落
+            return list(fallback)
+        return [fallback[i] if d < 0 else d for i, d in enumerate(got)] or list(fallback)
 
     def _chk(self, err, where):
         if err != 0:
@@ -316,6 +382,7 @@ class TRTSession:
             item["ptr"] = None
             item["addr"] = 0
         self.io, self.outs, self.inp = [], [], None
+        self._out_raw, self._out_f32 = [], []
         self.context = self.engine = self.runtime = None
         return True
 
@@ -341,7 +408,11 @@ class TRTSession:
         raise RuntimeError("no execute API on %s" % type(self.context).__name__)
 
     def forward(self, tensor):
-        """单张量前向：H2D → execute → D2H → cudaDeviceSynchronize，返回本次输出列表。"""
+        """单张量前向：H2D → execute → D2H → cudaDeviceSynchronize，返回本次输出列表。
+
+        PERF_ON 打开时按段计时并累计进 self.perf（h2d/exec/d2h/sync，单位 ms），为了让 GPU 前向能被
+        单独停表，期间会在 execute 之后补一次 cudaDeviceSynchronize（默认关闭、不影响生产路径）。
+        """
         if getattr(self, "_closed", False) or self.inp is None:
             raise RuntimeError("TRTSession 已关闭（close() 后不能再前向）：%s" % self.engine_path)
         host_in = np.ascontiguousarray(tensor, dtype=self.inp["dtype"])
@@ -349,19 +420,61 @@ class TRTSession:
             raise ValueError("输入尺寸不匹配：engine %s 期望 %d 个元素（shape %s），收到 %d（shape %s）"
                              % (self.input_name, self.inp["count"], self.input_shape,
                                 host_in.size, list(host_in.shape)))
+        perf = self.perf if _PERF_ON else None
+        t = time.perf_counter() if perf is not None else 0.0
         self._chk(self.cuda.cudaMemcpy(self.inp["ptr"],
                                        host_in.ctypes.data_as(ctypes.c_void_p),
                                        ctypes.c_size_t(host_in.nbytes), H2D), "cudaMemcpyH2D")
+        if perf is not None:
+            now = time.perf_counter()
+            perf["h2d_ms"] += (now - t) * 1000.0
+            perf["h2dBytes"] += int(host_in.nbytes)
+            perf["forwardCalls"] += 1
+            t = now
         self.lastApi = self._launch(0)
+        if perf is not None:                               # 停表 GPU 前向（launch 本身是异步的）
+            self._chk(self.cuda.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
+            now = time.perf_counter()
+            perf["exec_ms"] += (now - t) * 1000.0
+            t = now
+        bufs = self._host_out_buffers()
         outs = []
-        for item in self.outs:
-            host = np.empty(item["count"], dtype=item["dtype"])
-            self._chk(self.cuda.cudaMemcpy(host.ctypes.data_as(ctypes.c_void_p), item["ptr"],
+        for k, item in enumerate(self.outs):
+            buf, ret = bufs[k]
+            self._chk(self.cuda.cudaMemcpy(buf.ctypes.data_as(ctypes.c_void_p), item["ptr"],
                                            ctypes.c_size_t(item["nbytes"]), D2H),
                       "cudaMemcpyD2H")
-            outs.append(host.reshape(item["shape"]).astype(np.float32))
+            if ret is None:
+                outs.append(buf.reshape(item["shape"]).astype(np.float32))
+            elif item["dtype"] == "float32":
+                outs.append(ret)                           # 复用缓冲本身：零拷贝、零分配
+            else:
+                np.copyto(ret, buf.reshape(item["shape"]), casting="unsafe")
+                outs.append(ret)
+        if perf is not None:
+            now = time.perf_counter()
+            perf["d2h_ms"] += (now - t) * 1000.0
+            perf["d2hBytes"] += sum(int(i["nbytes"]) for i in self.outs)
+            t = now
         self._chk(self.cuda.cudaDeviceSynchronize(), "cudaDeviceSynchronize")   # 同步后停表
+        if perf is not None:
+            perf["sync_ms"] += (time.perf_counter() - t) * 1000.0
         return outs
+
+    def _host_out_buffers(self):
+        """[(拷贝目标 raw 缓冲, 返回给调用方的 array 或 None)]：复用模式不分配，非复用模式每帧 np.empty。"""
+        out = []
+        for k, item in enumerate(self.outs):
+            if self.reuse_out:
+                if item["dtype"] == "float32":
+                    out.append((self._out_f32[k].reshape(-1), self._out_f32[k]))
+                else:
+                    out.append((self._out_raw[k], self._out_f32[k]))
+            else:
+                self.hostAlloc += 1
+                self.perf["hostAlloc"] += 1
+                out.append((np.empty(item["count"], dtype=item["dtype"]), None))
+        return out
 
     def _resolve_outputs(self, output_names):
         """把 run() 的 output_names 解析成 self.outs 下标表：None = 引擎输出顺序。

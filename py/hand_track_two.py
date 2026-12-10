@@ -41,6 +41,25 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    都过不了闸门才回退全帧检测。detectFrames 口径不变（局部成功反而跳过全帧），逐帧诊断带
    relocalize_attempt / relocalize_ok。
 
+⑦ 单帧开销优化（用户质疑「单帧性能太差」→ 先量化再优化，量化脚本 py/smoke_perf.py）：真机
+   poses_per_frame_median=2.0、pose_ms_median=11.2ms（每次 pose≈5.6ms），而静态 fp16 纯前向只有
+   1.39ms，说明大头不在前向。分段实测（双手合成图 60 帧中位数，3 轮交错取中位）每次 pose 的构成：
+   预处理 3.13ms（其中 PIL letterbox 2.49ms）、前向 1.62ms、crop 0.34ms、手性 0.32ms、D2H 0.11ms、
+   解码 0.06ms、闸门 0.05ms、track 更新/去重 0.18ms。据此做三件事：
+   a 同帧两只手的 crop 合并成 B=2 一次前向（动态引擎 py/engines/end2end_fp16_dyn.engine；
+     B=1 1.41 / B=2 1.54 / B=4 1.84ms），前置条件是把 SimCC 解码向量化——detect_image.decode_kps_batch
+     一次 argmax 解出 B 行，与逐手串行结果逐点一致（实测 0.00px，旧 _decode_kps 只取 arr[0]，喂
+     batch>1 会静默丢样本）；
+   b TRTSession 输出主机缓冲构造期分配、每帧复用（旧版每次前向 2 个 np.empty + 2 次 astype 拷贝），
+     显存本来就是构造期一次 cudaMalloc、forward 期间 0 次（py/smoke_perf.py 用 cudart 计数器核过）；
+   c 归一化+转置直接写进预分配的 NCHW 输入缓冲（数值与 (canvas-MEAN)/STD 逐位相同）。
+   合计每帧 12.08ms → 9.54ms（-21%），每次 pose 5.44ms → 4.00ms。动态引擎缺失、或 pose 不是真
+   hd2.Pose（自检里的分数改写/失败注入包装器）时自动回落逐手串行，原因记在 HttTracker.batch_reason。
+   预处理**没有**切 cv2：detect_image.letterbox_cv2 已实现且实测快 1.27ms/帧，但与 PIL 版画布最大差
+   13 灰阶、关键点最大差 7.28px（任务给的直接换入门槛 ≤1px 不达标），且切到 cv2 后 py/hand_track_two.py
+   的 two_twoHands 检查（.dev/fixtures/J_blur 双眼模糊双手图）从通过变失败——不拿测试迁就实现，缺省用
+   与现网逐位等价的 PIL（BATCH_PREPROCESS 一行可切）。
+
 离线验收（py_run target=.venv-trt path=py/hand_track_two.py）：单手 fixture、双手旋转合成图、双手 30 帧
 抖动序列（frames_with_2hands ≥ 27）、单手 30 帧抖动序列（任何一帧都不许 2 只手）、同手嵌套框用例（只
 接受 1 只）、退化序列（中途抽掉一只手 10 帧，不许出假手），以及 acceptance 段的 5 条硬验收：a 单手 30
@@ -68,9 +87,17 @@ from PIL import Image                                    # noqa: E402
 import detect_image as di                                # noqa: E402
 import handedness as hn                                  # noqa: E402
 import hand_detect_two as hd2                            # noqa: E402
-from trt_backend import trt_register_dll                  # noqa: E402
+from trt_backend import TRTSession, trt_register_dll         # noqa: E402
 
 TRACK_PAD = 1.3                 # track bbox 裁剪外扩倍数（每帧 pose 的输入上下文）
+# —— 双手合并批量前向（同帧两只手的 crop 拼成 B=2 一次前向）——
+BATCH_POSE = True               # 总开关：动态引擎缺失/pose 不是真 hd2.Pose 时自动回落逐手串行
+# 批量路径的预处理实现：pil = 与现网逐位等价的 PIL letterbox；cv2 = 更快但与 PIL 有重采样差异
+# （py/smoke_perf.py 实测：画布最大差 13 灰阶、关键点最大差 7.28px；任务给的直接换入门槛是 ≤1px，
+#  不达标，故缺省仍用 pil；cv2 实现在 detect_image.letterbox_cv2，切过来只需改这一行并复测）。
+BATCH_PREPROCESS = "pil"
+BATCH_POSE_MAX = 2              # = MAX_TRACKS：动态引擎的 optimization profile 是 1/4/4，B=2 在范围内
+DYN_ENGINE = os.path.join(HERE, "engines", "end2end_fp16_dyn.engine")   # 动态 batch fp16（1.41/1.54/1.84ms）
 # pose 成功后的 track bbox = 21 点包围盒 × BBOX_GROW（比关键点略松一圈，避免裁掉手掌外缘）。
 # 新建 track 时**不**用 21 点包围盒，而是沿用刚验过的检测框：否则首帧 track 会用一个比验证时更紧的
 # 窗口重跑 pose，实测 21 点强点数会从 21 掉到 19~20（.dev/hand_track_two_report.json 单手段）。
@@ -432,9 +459,19 @@ def htt_pose_record(pose, img, bbox, thr, geom, track_id=None):
     t0 = time.perf_counter()
     crop, rect = hd2.crop_square(img, bbox, TRACK_PAD)
     kps = pose.infer(crop)
+    pose_ms = (time.perf_counter() - t0) * 1000.0
+    return htt_pose_record_kps(img, np.asarray(kps), bbox, rect, thr, geom, track_id, pose_ms)
+
+
+def htt_pose_record_kps(img, kps, bbox, rect, thr, geom, track_id=None, pose_ms=0.0):
+    """已算好的 crop 坐标关键点 → 原图坐标 + 闸门 + 手性，返回与 htt_pose_record 同形的 rec。
+
+    与 htt_pose_record 的唯一区别是 crop/infer 由调用方完成（批量前向路径共用同一套闸门与字段），
+    闸门口径、字段名、kps 四舍五入口径完全一致，两条路径的 rec 可以直接逐字段比对。
+    """
+    kps = np.array(kps, dtype=np.float32, copy=True)
     kps[:, 0] += rect[0]
     kps[:, 1] += rect[1]
-    pose_ms = (time.perf_counter() - t0) * 1000.0
     pts = [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 4)] for p in kps]
     gm = di.gate_metrics(pts, img.shape[1], img.shape[0])
     verdict = di.gate_verdict(gm, thr[0], thr[1], geom)
@@ -457,11 +494,89 @@ def htt_pose_record(pose, img, bbox, thr, geom, track_id=None):
             "pose_ms": round(pose_ms, 3)}
 
 
+class HttBatchPose:
+    """同帧多只手的 crop 合并成一次 B=n 前向（动态引擎），并把 SimCC 解码向量化。
+
+    B=1 1.41 / B=2 1.54 / B=4 1.84ms（动态 fp16 引擎实测，见 py/engines/batch_probe_report.json）：
+    两只手各跑一次静态前向要 2×1.39ms，合并成 B=2 只花 1.54ms。预处理默认走 PIL（与现网逐位等价），
+    cv2_preprocess=True 时走 detect_image.letterbox_cv2（几何一致、重采样不同，实测快但关键点差 7.28px）。
+    infer_batch 的输入是 crop 列表，输出逐手 (21,3) crop 像素坐标；闸门/手性不在这里做。
+    """
+
+    def __init__(self, engine=None, batch=BATCH_POSE_MAX, cv2_preprocess=False):
+        self.engine = engine or DYN_ENGINE
+        self.batch = int(batch)
+        self.cv2_preprocess = bool(cv2_preprocess)
+        self._in_buf = None                       # NCHW 输入缓冲：构造后第一次前向分配，之后复用
+        self.sess = TRTSession(self.engine, out_names=["simcc_x", "simcc_y"],
+                               batch=self.batch, reuse_out=True)
+        self.input_shape = list(self.sess.input_shape)
+        self.output_shapes = [list(s) for s in self.sess.outputs_shape]
+
+    def letterbox(self, crop_rgb):
+        if self.cv2_preprocess:
+            return di.letterbox_cv2(crop_rgb)
+        return di.letterbox(crop_rgb)
+
+    def infer_batch(self, crops):
+        """crops: [RGB uint8 crop] → (n,21,3) float32，行序与 crops 一致（1 ≤ n ≤ batch）。
+
+        不足 n<batch 时用最后一张补齐到满批再截断：同一张图重复两行的解码结果与真 B=1 逐位一致
+        （py/engines/batch_probe_parity.json 实测 0.0px），这样动态会话只按 batch 尺寸分配一次缓冲。
+        归一化+转置直接写进预分配的 NCHW 输入缓冲（省掉 stack/astype/sub/div 四个临时数组），
+        数值与 (canvas-MEAN)/STD 逐位相同（py/smoke_perf.py 的 normalize_probe 实测 maxDev=0.0）。
+        """
+        n = len(crops)
+        if n < 1:
+            raise ValueError("infer_batch 需要至少 1 个 crop")
+        if n > self.batch:
+            raise ValueError("infer_batch 一次最多 %d 张，收到 %d" % (self.batch, n))
+        padded = list(crops) + [crops[-1]] * (self.batch - n)
+        canvases, tfs = [], []
+        for crop in padded:
+            canvas, tf = self.letterbox(crop)
+            canvases.append(canvas)
+            tfs.append(tf)
+        if self._in_buf is None:
+            self._in_buf = np.empty((self.batch, 3, di.INPUT_SIZE, di.INPUT_SIZE), np.float32)
+        for i, canvas in enumerate(canvases):
+            self._in_buf[i] = ((canvas.astype(np.float32) - hd2.POSE_MEAN)
+                               / hd2.POSE_STD).transpose(2, 0, 1)
+        return di.decode_kps_batch(self.sess.forward(self._in_buf), tfs)[:n]
+
+
+def htt_make_batch_pose(pose, engine=None, batch=BATCH_POSE_MAX):
+    """按需建批量前向会话；不可用时返回 (None, 原因)，让调用方静默回落到逐手串行。
+
+    只在 pose 是真 hd2.Pose（真引擎）时才启用：smoke_fixes 里的分数改写/首帧失败包装器要逐次观察
+    infer 调用，批量路径会绕过它们，那不是被测量的语义。
+    """
+    if not BATCH_POSE:
+        return None, "BATCH_POSE=False（批量前向已关闭）"
+    if not isinstance(pose, hd2.Pose):
+        return None, "pose 不是 hd2.Pose（%s），保留逐手串行以维持包装器语义" % type(pose).__name__
+    if not os.path.isfile(engine or DYN_ENGINE):
+        return None, "动态引擎缺失：%s（回落到静态引擎逐手串行）" % \
+            os.path.relpath(engine or DYN_ENGINE, ROOT).replace("\\", "/")
+    try:
+        return HttBatchPose(engine=engine, batch=batch,
+                            cv2_preprocess=(BATCH_PREPROCESS == "cv2")), None
+    except Exception as exc:                             # noqa: BLE001 - 回落必须留原文
+        return None, "批量会话构造失败：%s: %s" % (type(exc).__name__, str(exc)[:200])
+
+
 class HttTracker:
     """有状态的双手跟踪器：一串帧依次喂 frame()，每帧返回与 hand_detect_two.run() 同形的 rec。"""
 
-    def __init__(self, det, pose, thr, geom):
+    def __init__(self, det, pose, thr, geom, batch_pose=None):
         self.det, self.pose, self.thr, self.geom = det, pose, thr, geom
+        # batch_pose=None 自动尝试（真 hd2.Pose + 动态引擎在 → 开启）；False 强制关闭；对象则直接用。
+        if batch_pose is None:
+            self.batch_pose, self.batch_reason = htt_make_batch_pose(pose)
+        elif batch_pose is False:
+            self.batch_pose, self.batch_reason = None, "batch_pose=False（调用方显式关闭）"
+        else:
+            self.batch_pose, self.batch_reason = batch_pose, None
         # 候选验证与跟踪用不同的面积闸门：候选按检测准入口径（下限 PREGATE_MIN_AREA），跟踪不做面积过滤
         # （track 已经过闸门验证，面积/宽高比只属于检测准入）。分数/链长/指尖展开闸门两者一致。
         self.cand_geom = dict(geom, min_area_ratio=PREGATE_MIN_AREA) if geom is not None else None
@@ -474,6 +589,7 @@ class HttTracker:
                          "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {}, "evictedStale": 0,
                          "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0,
                          "relocalizeAttempt": 0, "relocalizeOk": 0, "fullDetectFrames": 0,
+                         "batchForwards": 0, "batchPoses": 0,
                          "trackCount": {}, "secondMissReasons": {}}
 
     def _reject(self, why, bucket):
@@ -779,22 +895,58 @@ class HttTracker:
                                "fullDetectRan": full_ran, "windows": reloc["windows"]}
         return stats, poses, diag
 
+    def _batch_infer(self, img, trs):
+        """同帧多只手的 track crop 合并成一次 B=n 前向：{track_id: (kps_crop, rect, pose_ms 份额)}。
+
+        crop 与串行路径用同一个 hd2.crop_square(img, bbox, TRACK_PAD)（同一 bbox、同一补边规则），
+        因此批量与串行拿到的输入图逐像素一致，剩下的差异只有「一次前向 vs 两次前向」的数值误差
+        （动态 fp16 引擎 B=1 与静态 fp16 引擎实测差 1.42px，B=1 vs B=2 同一引擎为 0.0px）。
+        pose_ms 按手均摊（一次前向的总耗时 / 手数），这样逐 track 的诊断字段口径不变、相册合计不虚高。
+        """
+        crops, rects = [], []
+        for tr in trs:
+            crop, rect = hd2.crop_square(img, tr["bbox"], TRACK_PAD)
+            crops.append(crop)
+            rects.append(rect)
+        t0 = time.perf_counter()
+        kpss = self.batch_pose.infer_batch(crops)
+        share = (time.perf_counter() - t0) * 1000.0 / float(max(1, len(kpss)))
+        self.counters["batchForwards"] += 1
+        self.counters["batchPoses"] += len(kpss)
+        return {tr["id"]: (np.asarray(kps, dtype=np.float32), rect, share)
+                for tr, rect, kps in zip(trs, rects, kpss)}
+
     def frame(self, img, tag="frame"):
-        """一帧：先按 track 逐个 pose，再按需检测补手；返回 rec（字段与 hand_detect_two.run 同形）。"""
+        """一帧：先按 track 逐个 pose（两只手时合并成一次批量前向），再按需检测补手；返回 rec。"""
         self.frame_idx += 1
         self._w, self._h = img.shape[1], img.shape[0]
         t_all = time.perf_counter()
         poses = poses_track = 0
         pose_ms = det_ms = 0.0
         track_diag = []
-        for tr in list(self.tracks):
+        tracks_now = list(self.tracks)
+        batched = {}
+        if self.batch_pose is not None and len(tracks_now) >= 2 and poses < POSE_CAP_FRAME:
+            try:
+                batched = self._batch_infer(
+                    img, tracks_now[:min(MAX_TRACKS, POSE_CAP_FRAME - poses)])
+            except Exception as exc:                     # noqa: BLE001 - 批量失败必须回落而不是掉帧
+                self.batch_reason = ("批量前向异常，本帧起回落逐手串行：%s: %s"
+                                     % (type(exc).__name__, str(exc)[:200]))
+                self.batch_pose, batched = None, {}
+        for tr in tracks_now:
             if poses >= POSE_CAP_FRAME:
                 tr["misses"] += 1
                 track_diag.append({"id": tr["id"], "stage": "pose_cap", "bbox": tr["bbox"],
                                    "accepted": False, "misses": tr["misses"],
                                    "dropReason": "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME})
                 continue
-            rec = htt_pose_record(self.pose, img, tr["bbox"], self.thr, self.track_geom, tr["id"])
+            if tr["id"] in batched:
+                kps, rect, share = batched[tr["id"]]
+                rec = htt_pose_record_kps(img, kps, tr["bbox"], rect, self.thr,
+                                          self.track_geom, tr["id"], share)
+            else:
+                rec = htt_pose_record(self.pose, img, tr["bbox"], self.thr, self.track_geom, tr["id"])
             poses += 1
             poses_track += 1
             pose_ms += rec["pose_ms"]
@@ -922,6 +1074,9 @@ class HttTracker:
                     (dstats["verified"] if dstats else 0),
                 "det_ms": round(det_ms, 3), "pose_ms": round(pose_ms, 3), "posesUsed": poses,
                 "posesTrack": poses_track, "poseCapHit": bool(dstats and dstats["capDropped"]),
+                "batch": {"enabled": self.batch_pose is not None, "reason": self.batch_reason,
+                          "forwards": self.counters["batchForwards"],
+                          "poses": self.counters["batchPoses"]},
                 "spawn": {"attempt": self.counters["spawnAttempt"],
                           "ok": self.counters["spawnOk"],
                           "rejected": dict(self.counters["spawnRejected"])},

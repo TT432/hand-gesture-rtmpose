@@ -119,8 +119,61 @@ def letterbox(img_rgb):
                     "resize": "PIL.BILINEAR"}
 
 
-def _decode_kps(outs, tf):
-    """SimCC 解码到「输入画布对应原图像素」：argmax / SPLIT，分数取 min(max_x, max_y)。"""
+# cv2 letterbox 的插值口径：下采样用 INTER_AREA（与 PIL BILINEAR 的预滤波口径最接近，实测差异最小），
+# 上采样用 INTER_LINEAR（cv2 的 INTER_AREA 上采样等价于最近邻，会明显掉精度）。
+CV2_DOWNSCALE = "INTER_AREA"
+CV2_UPSCALE = "INTER_LINEAR"
+_CV2 = None
+
+
+def _cv2():
+    """按需 import cv2（.venv-trt 已装 opencv-python；缺 cv2 时由调用方回落到 PIL 版）。"""
+    global _CV2
+    if _CV2 is None:
+        import cv2
+
+        _CV2 = cv2
+    return _CV2
+
+
+def letterbox_cv2(img_rgb, downscale=None, upscale=None):
+    """cv2.resize + cv2.copyMakeBorder 版 letterbox，几何与 PIL 版逐字段一致。
+
+    缩放比例 / 缩放后尺寸 / 居中偏移的算法与 letterbox() 保持同一份（scale=min(256/w,256/h)、
+    round 到整数、pad 取整除法），只有重采样与补边换成 cv2：同样的输入得到同样的 tf 参数，
+    下游 SimCC 解码口径完全不变。缩小走 INTER_AREA、放大走 INTER_LINEAR（见 CV2_* 常量注释）。
+    """
+    import numpy as np
+
+    cv2 = _cv2()
+    h, w = img_rgb.shape[:2]
+    scale = min(INPUT_SIZE / w, INPUT_SIZE / h)
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    interp = (downscale if (nw < w or nh < h) else upscale) or \
+             (CV2_DOWNSCALE if (nw < w or nh < h) else CV2_UPSCALE)
+    resized = cv2.resize(np.ascontiguousarray(img_rgb[:, :, :3]), (nw, nh),
+                         interpolation=getattr(cv2, interp))
+    pad_x, pad_y = (INPUT_SIZE - nw) // 2, (INPUT_SIZE - nh) // 2
+    canvas = cv2.copyMakeBorder(resized, pad_y, INPUT_SIZE - nh - pad_y,
+                                pad_x, INPUT_SIZE - nw - pad_x,
+                                cv2.BORDER_CONSTANT, value=(0, 0, 0))
+    if canvas.shape[:2] != (INPUT_SIZE, INPUT_SIZE):        # 补边量取整后被丢掉的行列，右下补齐
+        canvas = cv2.copyMakeBorder(canvas, 0, INPUT_SIZE - canvas.shape[0],
+                                    0, INPUT_SIZE - canvas.shape[1],
+                                    cv2.BORDER_CONSTANT, value=(0, 0, 0))
+    return np.ascontiguousarray(canvas), {
+        "scale": scale, "padX": int(pad_x), "padY": int(pad_y),
+        "resized": [int(nw), int(nh)], "orig": [int(w), int(h)],
+        "resize": "cv2." + interp}
+
+
+def decode_kps_batch(outs, tfs):
+    """SimCC 批量解码：一次 argmax 解出所有样本，返回 (B,21,3) 的 float32。
+
+    tfs 是与 outs 第 0 维逐行对应的 letterbox 变换参数（{scale,padX,padY}）。向量化口径与
+    _decode_kps 完全一致：argmax/SPLIT → 减 pad → 除 scale；分数取 min(max_x, max_y)。
+    B=1 时与旧实现逐位相同；试过旧实现只取 arr[0]，喂 B=2 会把第 2 只手静默丢掉。
+    """
     import numpy as np
 
     xs = ys = None
@@ -129,18 +182,30 @@ def _decode_kps(outs, tf):
         if arr.ndim != 3:
             continue
         if xs is None:
-            xs = arr[0]
+            xs = arr
         elif ys is None:
-            ys = arr[0]
+            ys = arr
     if xs is None or ys is None:
         raise RuntimeError("unexpected onnx outputs: " + str([np.asarray(o).shape for o in outs]))
-    ix = np.argmax(xs, axis=1).astype(np.float32)
-    iy = np.argmax(ys, axis=1).astype(np.float32)
-    kps = np.empty((int(xs.shape[0]), 3), dtype=np.float32)
-    kps[:, 0] = (ix / SPLIT - tf["padX"]) / tf["scale"]
-    kps[:, 1] = (iy / SPLIT - tf["padY"]) / tf["scale"]
-    kps[:, 2] = np.minimum(xs.max(axis=1), ys.max(axis=1))   # 官方 get_simcc_maximum
+    tfs = list(tfs)
+    b = int(min(len(tfs), xs.shape[0], ys.shape[0]))
+    if b <= 0:
+        raise ValueError("decode_kps_batch 需要至少 1 个样本，收到 tfs=%d" % len(tfs))
+    ix = np.argmax(xs[:b], axis=2).astype(np.float32)
+    iy = np.argmax(ys[:b], axis=2).astype(np.float32)
+    sx = np.asarray([float(t["scale"]) for t in tfs[:b]], dtype=np.float32)
+    px = np.asarray([float(t["padX"]) for t in tfs[:b]], dtype=np.float32)
+    py = np.asarray([float(t["padY"]) for t in tfs[:b]], dtype=np.float32)
+    kps = np.empty((b, int(xs.shape[1]), 3), dtype=np.float32)
+    kps[:, :, 0] = (ix / SPLIT - px[:, None]) / sx[:, None]
+    kps[:, :, 1] = (iy / SPLIT - py[:, None]) / sx[:, None]
+    kps[:, :, 2] = np.minimum(xs[:b].max(axis=2), ys[:b].max(axis=2))   # 官方 get_simcc_maximum
     return kps
+
+
+def _decode_kps(outs, tf):
+    """SimCC 解码到「输入画布对应原图像素」：argmax / SPLIT，分数取 min(max_x, max_y)。"""
+    return decode_kps_batch(outs, [tf])[0]
 
 
 def run_onnx(img_rgb, model_path):
