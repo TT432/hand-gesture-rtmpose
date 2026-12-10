@@ -61,7 +61,9 @@ IOU_THR, MAX_HANDS = 0.40, 2
 # 单窗口 pose 次数上界：只按分数取最前面的 2 个候选（= 用户提的 top-2），凑满 2 只手立刻停。
 # 不是全帧共享预算、也不是 rank 截断——每个窗口各自有 2 次机会，前面的窗口失败不吃后面的。
 POSE_TRIES_PER_WINDOW = 2
-GATE_KPS_MEAN = 0.30                            # 21 点峰值均值下限（低于此视为无效手，丢弃而非硬凑）
+# 兼容常量：数值来自 detect_image（闸门常量只许有一份）。真正生效的地板按来源分档，
+# 由 detect_image.gate_floor(geom, "spawn") 动态给出（config.json 的 kps_mean_min_spawn）。
+GATE_KPS_MEAN = di.GATE_KPS_MEAN_MIN
 WIN_CLIP_PX = 3.0                               # bbox 距窗口/画面边 ≤3 px 视为被裁切
 EDGE_REPEATS, EDGE_MARGIN = 5, 3                # 贴边回归：贴右边界留 3 px，抖动重跑 5 次
 FRAME_FUSION_MS, CAMERA_FPS = 1.0, 30.0         # 坐标映射/汇总开销估值；摄像头 30 fps → 33.3 ms
@@ -287,7 +289,7 @@ def hand_record(pose, img, cand, thr, geom):
             "chainOverPalm": gm["chainOverPalm"], "tipSpreadOverPalm": gm["tipSpreadOverPalm"],
             "areaOverFrame": gm["areaOverFrame"], "gate": verdict["bad"], "weak": verdict["weak"],
             "hard": verdict["hard"], "soft": verdict["soft"],
-            "accepted": (not verdict["drop"]) and gm["kpsScoreMean"] >= GATE_KPS_MEAN,
+            "accepted": not verdict["drop"],
             "handedness": {k: hd.get(k) for k in ("label", "confidence", "cross", "sinTheta",
                                                   "primary", "secondary", "agreeSecondary",
                                                   "thumbLenOverPalm", "reason")},
@@ -365,12 +367,15 @@ def clip_flags(bbox, rect, img_w, img_h, px=WIN_CLIP_PX):
 
 
 def _reason(rec):
-    """单条记录被丢弃的具体原因（闸门原文 + 均值下限），accepted 时返回 None。"""
+    """单条记录被丢弃的具体原因（闸门原文，accepted 时返回 None）。
+
+    去留只由闸门决定（detect_image.gate_verdict 的分档硬地板 + 弱证据），这里不再叠加第二套
+    kpsScoreMean 常数判定——rec["gate"] 就是 verdict["bad"]，复制一份阈值只会在 config 改地板后
+    与闸门打架（T7）。
+    """
     if rec["accepted"]:
         return None
     parts = list(rec["gate"] or [])
-    if rec["kpsScoreMean"] < GATE_KPS_MEAN:
-        parts.append("kpsScoreMean %.4f < %.2f" % (rec["kpsScoreMean"], GATE_KPS_MEAN))
     return "; ".join(parts) if parts else "dropped"
 
 
@@ -943,7 +948,7 @@ def camera_smoke(recs):
 def main():
     trt_register_dll()
     res = {"ok": False, "errors": [], "checks": {},
-           "threshold": {"det_score": DET_SCORE_THR, "kps_mean_min": GATE_KPS_MEAN}}
+           "threshold": {"det_score": DET_SCORE_THR}}
     try:
         base = load(IMG)
         t0 = time.perf_counter()
@@ -951,6 +956,7 @@ def main():
         res["load_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
         thr, geom = di.gate_thresholds(), di.gate_config()   # py/config.json：detect_min_score / kps_min_score
         res["threshold"].update({"gate_kps_min": thr[1], "gate_detect_min": thr[0], "geom": geom,
+                                 "kps_mean_min": di.gate_floor(geom, "spawn")[1],
                                  "iouThrPy": IOU_THR, "maxHands": MAX_HANDS,
                                  "poseTriesPerWindow": POSE_TRIES_PER_WINDOW,
                                  "poseTriesFrameUpperBound": POSE_TRIES_PER_WINDOW * 3,
@@ -1089,7 +1095,7 @@ def main():
         res["notes"] = [
             "检测器：%s（%s）；取框阈值 %.2f 与 21 点闸门（gate_verdict + kpsScoreMean≥%.2f）语义未改"
             % (det.backend, _rel(DET_ENGINE) if det.backend == "trt" else _rel(DET_ONNX),
-               DET_SCORE_THR, GATE_KPS_MEAN),
+               DET_SCORE_THR, di.gate_floor(geom, "spawn")[1]),
             "窗口：①full 整帧 ②left_half ③right_half（半幅兜底，仅 w>h）；凑满 %d 只通过闸门的手"
             "立即跳出，不再跑后续窗口" % MAX_HANDS,
             "pose：%s 单次前向、无 flip TTA；crop padding %.2f；按需 pose——单窗口只取分数 top-%d、"

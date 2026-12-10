@@ -31,6 +31,13 @@ d2 跨手误锚（T2）：Track A 丢失（misses=2）、Track B 健康且在 A 
    dedupe_reloc 跳过、A 不被锚到 B、当帧 handCount=1；检测之后的补跑去重同帧摘掉重合 track。
 d3 KF 正值保护（T3）：h=100、vheight=-15 连续外推 30 次 → height/aspect 保持正值、bbox 不退化。
 d4 去重传递性（T4）：C 同时与 A、B 冲突且最可信 → kept 只留 C，任意两项无 htt_conflict。
+e1 票决平票（T5）：["left","right"] 与 ["right","left"] → unknown/stable=False（旧口径按循环顺序偏向 left）；
+   ["left","left","right"] → left、["right","right","left"] → right；单帧 ["left"]/["right"] 仍立即生效。
+e2 手性小夹角置信度（T6）：sinTheta≈0.05 < SIN_GATE 0.15 → label unknown 且 confidence 恰为 0.0
+   （旧口径保留 0.45）；同一构造下 |sinTheta| 过门的对照帧仍是 left/right 且置信度 > 0。
+e3 闸门口径唯一（T7）：overrides kps_mean_min_spawn=0.25 下，hand_detect_two.hand_record 与
+   hand_track_two.htt_pose_record_kps 的 accepted/gate 逐字段一致（旧口径 0.30 常数会让两者打架）；
+   detect_image.gate_rules 不再产出 bboxScore 弱规则（死规则已删），_reason 不再拼第二套地板文本。
 临时目录落 .dev/smoke_fixes/（不入库），跑完删除；不碰 py/models、py/engines、py/config.json。
 """
 import json
@@ -906,6 +913,187 @@ def sfx_case_t4_dedupe():
 
 
 
+def sfx_case_t5_vote_tie():
+    """T5：平票不再偏向 "left"。
+
+    旧口径 = for lab in ("left","right"): 占比 ≥0.5 就取 → 偶数帧 50/50（["left","right"]）直接输出
+    left 且 stable=True。这里同时复刻旧口径作对照证明新口径确实改了结论。
+    """
+    cases = {"tieLeftFirst": ["left", "right"], "tieRightFirst": ["right", "left"],
+             "tieFourAlt": ["left", "right", "left", "right"],
+             "tieWithUnknown": ["left", "right", "unknown"],
+             "majorLeft": ["left", "left", "right"], "majorRight": ["right", "right", "left"],
+             "singleLeft": ["left"], "singleRight": ["right"]}
+    want = {"tieLeftFirst": "unknown", "tieRightFirst": "unknown", "tieFourAlt": "unknown",
+            "tieWithUnknown": "unknown", "majorLeft": "left", "majorRight": "right",
+            "singleLeft": "left", "singleRight": "right"}
+
+    def legacy(seq, min_ratio=htt.VOTE_MIN_RATIO):
+        """修复前的算法原样复刻：只按 left→right 顺序查占比。"""
+        seq = [lab if lab in ("left", "right") else "unknown" for lab in list(seq)[-htt.VOTE_WINDOW:]]
+        n = len(seq)
+        counts = {k: seq.count(k) for k in ("left", "right", "unknown")}
+        for lab in ("left", "right"):
+            if n and counts[lab] / float(n) >= float(min_ratio):
+                return lab
+        return "unknown"
+
+    rows = {}
+    for key, seq in cases.items():
+        label, detail = htt.htt_vote_labels(seq)
+        rows[key] = {"votes": seq, "label": label, "want": want[key],
+                     "stable": detail["stable"], "ratio": detail["ratio"],
+                     "counts": detail["counts"], "tie": detail.get("tie", False),
+                     "legacy": legacy(seq)}
+    ties = [k for k, seq in cases.items() if want[k] == "unknown"]
+    track = {"votes": []}
+    pushed = [htt.htt_vote_push(track, lab)[0] for lab in ("left", "right", "left", "right")]
+    return {"rows": rows, "wrong": [k for k, v in rows.items() if v["label"] != v["want"]],
+            "tieCases": ties, "pushSeqAlt": pushed, "pushWindow": track.get("votes"),
+            "pass": (all(v["label"] == v["want"] for v in rows.values())
+                     and all(v["stable"] is False and v["tie"] for k, v in rows.items()
+                             if k in ties)
+                     and all(v["stable"] is True and v["ratio"] == 1.0 for k, v in rows.items()
+                             if k in ("singleLeft", "singleRight"))
+                     and all(rows[k]["label"] == "unknown" and rows[k]["legacy"] == "left"
+                             for k in ("tieLeftFirst", "tieFourAlt"))
+                     and pushed == ["left", "unknown", "left", "unknown"]
+                     and track["votes"] == ["left", "right"] * 2)}
+
+
+def sfx_t6_kps(sin_target=0.05, span=400.0, off=(100.0, 100.0)):
+    """镜像骨架（食指在拇指侧 → 一次/二次判据 agree）+ 拇指 CMC 拉到几乎与「腕→中指 MCP」共线。
+
+    sin_theta = sin(∠(v1,v2)) ≈ sin_target；镜像让 primary=right 与 secondary=right 一致，于是旧口径
+    confidence = 0.60·(|sin|/0.60) + 0.40·agree = 0.05 + 0.40 ≈ 0.45（= 用户实测的 0.45）。
+    """
+    x = lambda u: off[0] + (1.0 - u) * span                 # noqa: E731 - 镜像 x
+    y = lambda v: off[1] + v * span                         # noqa: E731
+    kps = [[round(x(u), 2), round(y(v), 2), 0.92] for u, v in SFX_HAND_UNIT]
+    kps[1] = [round(x(0.5) + sin_target * 0.30 * span, 2), round(y(0.90) - 0.30 * span, 2), 0.92]
+    return kps
+
+
+def sfx_case_t6_handedness_angle_conf():
+    """T6：小夹角 unknown 的置信度必须归零（旧口径留着 0.45，与 cast_gate 失败的 0.0 不一致）。"""
+    kps = sfx_t6_kps()
+    geo = hn.hn_geometry(kps)                               # 纯几何（分数门槛不参与）
+    gated = hn.hn_compute_handedness(kps)                   # 现行口径
+    ctrl = hn.hn_geometry(sfx_synth_kps(400.0, 400.0, 100.0, 100.0))   # 同一骨架未动拇指 CMC → 过门
+
+    def legacy_conf(out):
+        """修复前的置信度算法原样复刻（去掉「unknown 归零」这一条）。"""
+        sin = abs(float(out.get("sinTheta") or 0.0))
+        conf = 0.60 * min(1.0, sin / 0.60) + 0.40 * (1.0 if out.get("agreeSecondary") else 0.0)
+        if not out.get("agreeSecondary"):
+            conf *= 0.70
+        if not out.get("inLenRatio", True):
+            conf *= 0.80
+        return round(max(0.0, min(1.0, conf)), 3)
+
+    pick = ("label", "confidence", "reason", "sinTheta", "cross", "primary", "secondary",
+            "agreeSecondary", "thumbLenOverPalm", "inLenRatio")
+    return {"sinGate": hn.SIN_GATE, "kpsThumbCmc": kps[1],
+            "geometry": {k: geo.get(k) for k in pick},
+            "gated": {k: gated.get(k) for k in pick},
+            "control": {k: ctrl.get(k) for k in pick},
+            "legacyConfidence": legacy_conf(geo),
+            "pass": (abs(geo["sinTheta"]) < hn.SIN_GATE
+                     and geo["label"] == "unknown" and geo["confidence"] == 0.0
+                     and geo["reason"] == "angle too small"
+                     and legacy_conf(geo) >= 0.40
+                     and gated["label"] == "unknown" and gated["confidence"] == 0.0
+                     and gated.get("castPass") is True
+                     and ctrl["label"] in ("left", "right") and ctrl["confidence"] > 0.0)}
+
+
+class SfxFixedPose:
+    """固定返回给定 crop 坐标 21 点的假 pose（只验闸门/手性口径，不碰引擎）。"""
+
+    def __init__(self, kps):
+        self.kps = np.asarray(kps, np.float32)
+
+    def infer(self, _crop):
+        return self.kps.copy()
+
+
+def sfx_t7_kps(score=0.27, span=160.0, off=(140.0, 90.0)):
+    """T7 用的 21 点：铺在 640×480 画面内，分数可控（缺省 0.27 落在 0.25~0.30 之间）。"""
+    return [[round(off[0] + u * span, 2), round(off[1] + v * span, 2), score]
+            for u, v in SFX_HAND_UNIT]
+
+
+def sfx_case_t7_gate_parity(thr, geom):
+    """T7：闸门只有一份口径——hand_record 不能再用 0.30 常数另立标准，bboxScore 死规则不许留着。
+
+    构造 kpsScoreMean=0.27 的合成手：overrides kps_mean_min_spawn=0.25 时应被两侧一起放行（旧口径
+    hand_record 会因 GATE_KPS_MEAN 0.30 判 accepted=False 而 track 侧放行）；缺省地板 0.30 时应被
+    两侧一起拒掉，且 _reason 只复述闸门原文（旧口径会再拼一条自己的 0.30 文本）。
+    """
+    import inspect
+
+    img = np.zeros((480, 640, 3), np.uint8)
+    box = [120.0, 80.0, 320.0, 280.0]
+    crop, rect = hd2.crop_square(img, box)                  # 与 hand_record 内部完全同一条路径
+    kps_orig = sfx_t7_kps()
+    kps_crop = [[round(float(p[0]) - rect[0], 4), round(float(p[1]) - rect[1], 4), p[2]]
+                for p in kps_orig]
+    cand = {"bbox": box, "score": 0.90, "window": "full", "clipped": []}
+    loose = di.gate_config(overrides={"kps_mean_min_spawn": 0.25})
+
+    def both(g):
+        rec_d = hd2.hand_record(SfxFixedPose(kps_crop), img, dict(cand), thr, g)
+        rec_t = htt.htt_pose_record_kps(img, kps_crop, box, rect, thr, g)
+        return rec_d, rec_t
+
+    d_loose, t_loose = both(loose)
+    d_strict, t_strict = both(geom)
+
+    m_low = {"bbox": [0.0, 0.0, 200.0, 200.0], "bboxScore": 0.20, "kpsScoreMean": 0.20,
+             "kpsScoreMin": 0.20, "kpsInsideMargin": True, "kpsOutMarginIdx": [],
+             "areaOverFrame": 0.10, "chainOverPalm": 0.80, "tipSpreadOverPalm": 0.30}
+    dead_floor = di.gate_floor(geom, "spawn")[1]
+    v_low = di.gate_verdict(m_low, thr[0], thr[1], geom)
+    v_mid = di.gate_verdict(dict(m_low, bboxScore=0.40, kpsScoreMean=0.40, kpsScoreMin=0.40),
+                            thr[0], thr[1], geom)
+    dead_check = {"bboxMin": min(di.GATE_WEAK_BBOX_SCORE, dead_floor),
+                  "floor": dead_floor,
+                  "lowRules": v_low["rules"], "lowDrop": bool(v_low["drop"]),
+                  "midRules": v_mid["rules"], "midDrop": bool(v_mid["drop"]),
+                  # 旧 bboxScore 弱规则能命中的每条（bboxScore < bbox_min）都已被硬地板先否决
+                  "deadUnderAllFloors": all(min(di.GATE_WEAK_BBOX_SCORE, f) <= f
+                                            for f in (geom["kps_mean_min_spawn"],
+                                                      geom["kps_mean_min_track"],
+                                                      di.GATE_KPS_MEAN_MIN))}
+    src_d, src_r = inspect.getsource(hd2.hand_record), inspect.getsource(hd2._reason)
+    return {"kpsScoreMean": d_loose["kpsScoreMean"], "cropRect": rect,
+            "loose": {"floor": di.gate_floor(loose, "spawn")[1],
+                      "detectAccepted": d_loose["accepted"], "trackAccepted": t_loose["accepted"],
+                      "detectGate": d_loose["gate"], "trackGate": t_loose["gate"]},
+            "strict": {"floor": di.gate_floor(geom, "spawn")[1],
+                       "detectAccepted": d_strict["accepted"],
+                       "trackAccepted": t_strict["accepted"],
+                       "detectGate": d_strict["gate"], "trackGate": t_strict["gate"],
+                       "detectReason": hd2._reason(d_strict),
+                       "detectReasonKpsHits": hd2._reason(d_strict).count("kpsScoreMean")},
+            "bboxScoreDeadRule": dead_check,
+            "weakRules": list(di.GATE_WEAK_RULES),
+            "hardcodedGateInSource": ("GATE_KPS_MEAN" in src_d or "GATE_KPS_MEAN" in src_r),
+            "constantIsAlias": hd2.GATE_KPS_MEAN == di.GATE_KPS_MEAN_MIN,
+            "pass": (d_loose["accepted"] == t_loose["accepted"] is True
+                     and d_loose["gate"] == t_loose["gate"] == []
+                     and d_strict["accepted"] == t_strict["accepted"] is False
+                     and d_strict["gate"] == t_strict["gate"]
+                     and hd2._reason(d_strict) == "; ".join(d_strict["gate"])
+                     and hd2._reason(d_strict).count("kpsScoreMean") == 1
+                     and "bboxScore" not in v_low["rules"] and "bboxScore" not in v_mid["rules"]
+                     and v_low["rules"] == ["kpsScoreMean"] and v_low["drop"]
+                     and not v_mid["drop"] and v_mid["rules"] == []
+                     and dead_check["deadUnderAllFloors"] and "bboxScore" not in di.GATE_WEAK_RULES
+                     and not ("GATE_KPS_MEAN" in src_d or "GATE_KPS_MEAN" in src_r)
+                     and hd2.GATE_KPS_MEAN == di.GATE_KPS_MEAN_MIN)}
+
+
 def main():
     trt_register_dll()
     os.makedirs(SFX_DEV, exist_ok=True)
@@ -938,6 +1126,9 @@ def main():
         res["cases"]["d2_t2_reloc"] = sfx_case_t2_reloc(thr, geom)
         res["cases"]["d3_t3_kf"] = sfx_case_t3_kf()
         res["cases"]["d4_t4_dedupe"] = sfx_case_t4_dedupe()
+        res["cases"]["e1_t5_vote_tie"] = sfx_case_t5_vote_tie()
+        res["cases"]["e2_t6_angle_conf"] = sfx_case_t6_handedness_angle_conf()
+        res["cases"]["e3_t7_gate_parity"] = sfx_case_t7_gate_parity(thr, geom)
         if len(boxes) >= 1:
             res["cases"]["c5_handedness"] = sfx_case_handedness(pose, thr, geom, img, boxes[0])
         if len(boxes) >= 2:

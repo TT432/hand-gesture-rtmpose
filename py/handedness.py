@@ -169,6 +169,7 @@ def hn_geometry(kps):
     if abs(sin_theta) < SIN_GATE:
         out["label"] = "unknown"
         out["reason"] = "angle too small"
+        conf = 0.0            # unknown 必须零置信，与 cast_gate 失败时（confidence 0.0）一致
     else:
         out["label"] = primary
     out["confidence"] = round(max(0.0, min(1.0, conf)), 3)

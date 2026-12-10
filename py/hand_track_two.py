@@ -809,9 +809,10 @@ def htt_occupied_legacy(accepted, taken):              # noqa: ARG001 - 只给�
 def htt_vote_labels(labels, window=VOTE_WINDOW, min_ratio=VOTE_MIN_RATIO):
     """最近 window 帧标签 → 多数票；返回 (对外标签, 明细)。
 
-    规则：窗口内 left/right 任一占比 ≥ min_ratio 就取它；否则 unknown。窗口只吃**已经发生的帧**
-    （n ≤ window），所以 track 新建的第一帧 n=1、占比 1.0 → 直接采用当帧结果，不需要等 7 帧。
-    连续 window 帧都取不出多数（含全 unknown）才会对外 unknown。
+    规则：某侧票数**严格多于**另一侧、且占比 ≥ min_ratio 才取它；否则 unknown。平票（含全 unknown
+    的 0:0）一律 unknown：两票一个 left 一个 right 时没有任何证据偏向某侧，旧口径按循环顺序先命中
+    "left"，偶数帧 50/50 必然输出 left 并标 stable=True。窗口只吃**已经发生的帧**（n ≤ window），
+    所以 track 新建的第一帧 n=1、占比 1.0 → 直接采用当帧结果，不需要等 7 帧。
     """
     seq = [lab if lab in ("left", "right") else "unknown" for lab in list(labels)[-int(window):]]
     n = len(seq)
@@ -819,13 +820,14 @@ def htt_vote_labels(labels, window=VOTE_WINDOW, min_ratio=VOTE_MIN_RATIO):
     detail = {"window": int(window), "frames": n, "minRatio": float(min_ratio),
               "counts": counts, "label": "unknown", "ratio": 0.0, "stable": False,
               "raw": seq[-1] if seq else None}
-    if not n:
+    if not n or counts["left"] == counts["right"]:
+        detail["tie"] = bool(n)
         return "unknown", detail
-    for lab in ("left", "right"):
-        ratio = counts[lab] / float(n)
-        if ratio >= float(min_ratio):
-            detail.update({"label": lab, "ratio": round(ratio, 3), "stable": True})
-            return lab, detail
+    lab = "left" if counts["left"] > counts["right"] else "right"
+    ratio = counts[lab] / float(n)
+    if ratio >= float(min_ratio):
+        detail.update({"label": lab, "ratio": round(ratio, 3), "stable": True})
+        return lab, detail
     return "unknown", detail
 
 

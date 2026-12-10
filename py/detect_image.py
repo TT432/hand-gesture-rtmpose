@@ -504,12 +504,12 @@ def compute_metrics(kps):
 # 但 track 更新自带时序先验，低分不等于幻觉；新 spawn 没有先验，低分与幻觉手不可区分，必须严格。
 # 实测（.dev/smoke_fastmotion_report.json）：握拳图 spawn 档 0.319/0.253/0.259（模糊与偏暗档被 0.30 拒掉），
 # track 档 0.20 地板下三档全部过闸并输出 21 点。
-# 其余全部是**弱证据**（GATE_WEAK_RULES）：bboxScore 与两条几何比值 chainOverPalm / tipSpreadOverPalm
+# 其余全部是**弱证据**（GATE_WEAK_RULES）：两条几何比值 chainOverPalm / tipSpreadOverPalm
 # 只在低置信（kpsScoreMean < GATE_WEAK_GEO_SCORE 0.45）时才参与否决，高置信手一律不看它们。
 # 为什么把 bboxScore 从硬否决里摘掉：真机 27 次 drop 的原因串是「bboxScore 0.1151/0.1244/0.1047 < 0.48;
 # kpsScoreMin 0.0」，握拳/运动模糊时 21 点 SimCC 分数本来就会掉，用 0.48 当硬门槛等于要求「手必须张开
 # 且不动」。注意 bboxScore 与 kpsScoreMean 在本模型里是**同一个数**（无 bbox head，框级置信度就是 21 点
-# 峰值均值），所以软/硬的差别只体现在「0.25 弱证据 vs 0.30 硬地板」这条窄带里，真正决定去留的是硬地板。
+# 峰值均值），所以它的「0.25 弱证据」分支永远被同一分数的硬地板先否决（T7 已删），真正决定去留的是硬地板。
 GATE_MIN_SCORE_DEFAULT = 0.485    # 只作 info 记录（config.detect_min_score），不再是否决条件
 GATE_KPS_MIN_DEFAULT = 0.3        # 只作 info 记录（config.kps_min_score），不再是否决条件
 GATE_STRONG = 0.3
@@ -519,10 +519,10 @@ GATE_SOURCES = ("spawn", "track")   # gate_verdict 的 source 闭集；非法值
 # 硬条件：21 点必须落在画面内，边上留 5% 画面尺寸的越界容差（贴边/半只手出画是真实现象，
 # .dev/fixtures/hand_two_edges_1280x720.png 的双手就压着边框）；越出容差的点只可能来自幻觉手。
 GATE_FRAME_MARGIN = 0.05
-GATE_WEAK_GEO_SCORE = 0.45       # kpsScoreMean 低于它，弱证据（bboxScore/几何比值）才参与否决
+GATE_WEAK_GEO_SCORE = 0.45       # kpsScoreMean 低于它，弱证据（几何比值）才参与否决
 GATE_WEAK_CHAIN_RANGE = (0.25, 1.60)   # 弱证据：中指链长 / 掌尺度
 GATE_WEAK_TIP_SPREAD = 0.25            # 弱证据缺省：指尖最大间距 / 掌尺度（config.min_tip_spread 覆盖它）
-GATE_WEAK_BBOX_SCORE = 0.25            # 弱证据：bboxScore 下限（原 0.48 硬否决已废，见上方注释）
+GATE_WEAK_BBOX_SCORE = 0.25            # 历史值：bboxScore 弱规则已删（死规则，见 gate_rules），仅为文档/兼容保留
 # 几何 / 弱手阈值改为 py/config.json 驱动（缺省值 = 原常量）：
 #   min_area_ratio 0.005 / max_area_ratio 0.60：真手 6.46%(33) ~ 34.53%(1402)，空场景帧 2.25%，
 #     sunglasses 0.0%（21 点共线成一条竖线、宽度 0）→ 下限只用于挡退化框，不抬高。
@@ -541,7 +541,7 @@ GATE_GEOM_DEFAULT = {"min_area_ratio": 0.005, "max_area_ratio": 0.60,
 # 规则分档（gate_rules 的 kind）：hard = 硬否决（唯一一组）；weak = 弱证据（低置信才否决）；
 # info = 只记录不否决（检测器的框级分数门槛在这里已经不参与去留，但保留以便与旧报告对齐）。
 GATE_HARD_RULES = ("kpsScoreMean", "kpsOutsideFrame", "areaOverFrame")
-GATE_WEAK_RULES = ("bboxScore", "chainOverPalm", "tipSpreadOverPalm")
+GATE_WEAK_RULES = ("chainOverPalm", "tipSpreadOverPalm")   # bboxScore 已降级为 info（死规则，见 gate_rules）
 GATE_SOFT_RULES = ("kpsScoreMin",)               # 旧称「软闸门」，现在只作 info
 GATE_RULE_NAMES = ("bboxScore", "kpsScoreMin", "kpsScoreMean", "kpsOutsideFrame",
                    "areaOverFrame", "chainOverPalm", "tipSpreadOverPalm")
@@ -605,9 +605,10 @@ def gate_rules(m, min_score, kps_min, geom=None, overrides=None, source="spawn")
     """逐条规则求值：返回 [{"rule", "kind", "detail"}]，kind ∈ hard / weak / info。
 
     硬条件只有三条（GATE_HARD_RULES）：kpsScoreMean ≥ gate_floor(geom, source)（track 档 0.20 / spawn 档
-    0.30）、21 点在画内（5% 余量）、面积占比区间。后两条不随来源变化（不许放宽）。弱证据三条
-    （GATE_WEAK_RULES：bboxScore / chainOverPalm / tipSpreadOverPalm）只在
-    kpsScoreMean < GATE_WEAK_GEO_SCORE(0.45) 时参与否决。kpsScoreMin 只作 info 记录，不再否决
+    0.30）、21 点在画内（5% 余量）、面积占比区间。后两条不随来源变化（不许放宽）。弱证据两条
+    （GATE_WEAK_RULES：chainOverPalm / tipSpreadOverPalm）只在
+    kpsScoreMean < GATE_WEAK_GEO_SCORE(0.45) 时参与否决。bboxScore 因恒等于 kpsScoreMean 只能跟硬地板
+    同步，永远不可能独立否决，已从弱证据里删掉（只作 info 记录）；kpsScoreMin 同理只作 info，不再否决
     （真机握拳/模糊时单点分数会掉到 0.0，拿它否决等于拒绝一切非张开手）。
     每条否决都带具体规则名（GATE_RULE_NAMES 之一），便于排障时按规则定位。
     """
@@ -633,15 +634,10 @@ def gate_rules(m, min_score, kps_min, geom=None, overrides=None, source="spawn")
         hit("areaOverFrame", "hard",
             "areaOverFrame %.6f not in [%.3f,%.2f]" % (m["areaOverFrame"], am, ax))
     if low_conf:                                     # 弱证据：只有低置信手才看
-        # bboxScore 与本模型里的 kpsScoreMean 是**同一个数**（无 bbox head），所以这条弱证据的实际效果
-        # 是给低置信手再压一道地板。它必须跟随生效地板，否则 track 档的 0.20 会被它悄悄顶回 0.25
-        # （握拳 blur/dark 实测 0.2056~0.2329 全死在这一条上，硬地板其实已经放行了）。
-        bbox_min = min(GATE_WEAK_BBOX_SCORE, kps_mean_min)
-        if m["bboxScore"] < bbox_min:
-            hit("bboxScore", "weak",
-                "bboxScore %.4f < %.2f（低置信 %.4f < %.2f 才否决；min(%.2f, %s 地板 %.2f)）"
-                % (m["bboxScore"], bbox_min, m["kpsScoreMean"], GATE_WEAK_GEO_SCORE,
-                   GATE_WEAK_BBOX_SCORE, src, kps_mean_min))
+        # bboxScore 弱规则已删（T7 死规则）：本模型无 bbox head，bboxScore 恒等于 kpsScoreMean，
+        # 而旧的 bbox_min = min(GATE_WEAK_BBOX_SCORE 0.25, kps_mean_min ≤ 0.30) ≤ kps_mean_min，
+        # 所以它能命中的每一条都已经被 kpsScoreMean 硬地板先否决 → 永远不可能独立否决，只是往
+        # bad 里多写一条噪声。bboxScore 仍按 info 口径记录（见函数末的 kpsScoreMin info 项）。
         lo, hi = GATE_WEAK_CHAIN_RANGE
         if not lo <= m["chainOverPalm"] <= hi:
             hit("chainOverPalm", "weak",
