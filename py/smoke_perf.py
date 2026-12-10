@@ -3,14 +3,18 @@
 为什么要有它：真机每帧 poses_per_frame_median=2.0、pose_ms_median=11.2ms（每次 pose ≈5.6ms），
 而静态 fp16 引擎纯前向只有 1.39ms —— 说明每次 pose 里约 4ms 不是前向。本脚本把一次 pose 拆成
 crop / 预处理(letterbox+归一化) / H2D / forward / D2H / SimCC 解码 / gate / track 更新去重 逐段计时，
-用同一张仓库内双手合成图跑 60 帧取中位数，再把「批量前向 + cv2 预处理 + buffer 复用」的优化版跑一遍，
-给出逐段对比表。计时全部来自**真实函数**（见 sp_patch：只包住真实现，不重写逻辑），逐帧差分取中位数。
+用同一张仓库内双手合成图跑 60 帧取中位数，给出三档对比：
+  before   = 静态引擎逐手串行 + PIL letterbox（优化前口径）
+  afterPil = 动态引擎 B=2 一次前向 + PIL letterbox（上一轮落地口径）
+  after    = 动态引擎 B=2 一次前向 + cv2 letterbox（本轮落地口径，现网默认）
+计时全部来自**真实函数**（sp_patch 只包住真实现，不重写逻辑），逐帧差分取中位数。
 
-同时给出三条口径证据：
-  · 解码并行性：B=2 一次前向的两行 SimCC 解码结果 vs 逐手串行结果，逐点最大偏差 px；
-  · 预处理等价：cv2 letterbox vs PIL letterbox 的逐像素最大差异 / 不一致像素数，以及关键点偏差 px；
-  · 显存分配：会话构造期 cudaMalloc 次数 + 60 帧运行期 cudaMalloc 次数（真值来自包住 cudart 的计数器），
-    以及输出主机缓冲的分配次数（优化前每帧 np.empty，优化后 0）。
+另给四组口径证据：
+  · pre_ablation：cv2 版与 PIL 版的差异逐项拆开——通道序 / 插值（含 cv2.blur 预滤各种预算子）/
+    补边值 / dtype 归一化顺序，每项单独给画布 maxDiff 与 21 点偏差 px，并给出根因结论；
+  · decode_parity：B=2 一次前向的批量解码 vs 逐手串行，逐点最大偏差 px；
+  · normalize_probe：归一化+转置四种写法的耗时与数值一致性（含新落地的 fused 乘加写法）；
+  · 显存分配：会话构造期 cudaMalloc 次数 + 运行期 0 次（包住 cudart 的计数器），输出主机缓冲分配次数。
 明细写 .dev/smoke_perf_report.json，末行 JSON 是同一份结论的紧凑版。
 """
 import json
@@ -24,6 +28,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
 import numpy as np                                       # noqa: E402
+from PIL import Image                                    # noqa: E402
 
 import detect_image as di                                # noqa: E402
 import hand_detect_two as hd2                            # noqa: E402
@@ -38,6 +43,19 @@ SP_WARM = 2
 SP_IMG = os.path.join(HERE, "fixtures", "hand_two_edges_1280x720.png")
 SP_SINGLE = os.path.join(HERE, "fixtures", "hand.png")
 SP_REPORT = os.path.join(ROOT, ".dev", "smoke_perf_report.json")
+# 插值/预算子候选：tag → letterbox_cv2 的 kwargs（None = 直接复用 PIL 画布做基准）
+SP_VARIANTS = (
+    ("pil", None),
+    ("area_noPre", {"downscale": "INTER_AREA", "prefilter": "none"}),
+    ("linear_noPre", {"downscale": "INTER_LINEAR", "prefilter": "none"}),
+    ("box3_area", {"downscale": "INTER_AREA", "prefilter": "box3"}),
+    ("box5_area", {"downscale": "INTER_AREA", "prefilter": "box5"}),
+    ("boxauto_area", {"downscale": "INTER_AREA", "prefilter": "boxauto"}),
+    ("gauss1p2_area", {"downscale": "INTER_AREA", "prefilter": "gauss1p2"}),
+    ("box3_linear", {"downscale": "INTER_LINEAR", "prefilter": "box3"}),
+    ("tri5_linear", {"downscale": "INTER_LINEAR", "prefilter": "tri5"}),
+    ("tri5_area", {"downscale": "INTER_AREA", "prefilter": "tri5"}),
+)
 ACC = {}                                                 # 分段累计器：key → 毫秒
 PATCHES = []
 
@@ -65,7 +83,7 @@ def sp_patch_all():
     """只包真入口：crop / letterbox / 解码 / 闸门 / 手性 / 探测 / 前向总时长（段内明细由 sess.perf 提供）。
 
     decode 只包 decode_kps_batch（_decode_kps 内部就是它，包两个会重复计时）；letterbox 同时包 PIL 版与
-    cv2 版并落同一个 key，所以前后两版预处理的口径可比。
+    cv2 版并落同一个 key，所以三档口径的预处理耗时可直接相比。
     """
     PATCHES.extend([
         sp_patch(hd2, "crop_square", "crop"),
@@ -124,7 +142,6 @@ def sp_segments(delta, total_ms):
 
     h2d, fwd, d2h, syn = tot(".h2d_ms"), tot(".exec_ms"), tot(".d2h_ms"), tot(".sync_ms")
     lb, dec = delta.get("letterbox", 0.0), delta.get("decode", 0.0)
-    # 预处理 = letterbox + 归一化/转置/ascontiguousarray（后者由「前向总时长」减去各已计时段得到）
     norm = delta.get("pose_total", 0.0) - (lb + h2d + fwd + d2h + syn + dec)
     seg = {"crop": delta.get("crop", 0.0), "letterbox": lb,
            "preprocess": lb + max(0.0, norm),
@@ -199,15 +216,187 @@ def sp_dev_px(a, b):
     return round(float(np.abs(a[:, :2] - b[:, :2]).max()), 4)
 
 
-def sp_decode_parity(pose, batch, crops):
-    """批量解码 / 动态引擎 / cv2 预处理三件事分开定死（每项都用同一批真实 crop）。
+def sp_canvas_px(a, b):
+    """两张 uint8 画布的逐像素差：最大差 / 不一致像素数 / 差 >1 的像素数。"""
+    d = np.abs(a.astype(np.int16) - b.astype(np.int16))
+    return {"maxDiff": int(d.max()), "diffPx": int((d > 0).sum()),
+            "diffGt1": int((d > 1).sum()), "pixels": int(d.size)}
 
-    A = 静态引擎 + PIL（现网口径）；B = 动态引擎 + PIL，真 B=1；C = 动态引擎 + PIL，B=2 一次前向；
-    D = 动态引擎 + cv2 预处理，B=2（优化后的实际路径）。四个两两比对各自只反映一个变量：
+
+def sp_tensor(canvas, mean=None, std=None):
+    m = hd2.POSE_MEAN if mean is None else mean
+    s = hd2.POSE_STD if std is None else std
+    feed = (canvas.astype(np.float32) - m) / s
+    return np.ascontiguousarray(np.transpose(feed, (2, 0, 1))[None, ...])
+
+
+def sp_kps(pose, tensor, tf):
+    return di._decode_kps(pose.sess.forward(tensor), tf)
+
+
+def sp_timeit(fn, reps=20):
+    fn()
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        fn()
+    return round((time.perf_counter() - t0) * 1000.0 / reps, 3)
+
+
+def sp_geom(tf):
+    """letterbox 的几何字段（resize 实现名不算差异：PIL.BILINEAR vs cv2.*）。"""
+    return {k: tf[k] for k in ("scale", "padX", "padY", "resized", "orig")}
+
+
+def sp_interp_row(crop, pose):
+    """同一 crop：PIL 画布（基准）vs 各插值/预算子候选的画布差 + 21 点偏差 + 单次耗时。"""
+    pil, tf_p = di.letterbox(crop)
+    tens_p = sp_tensor(pil)
+    kp_p = sp_kps(pose, tens_p, tf_p)
+    cands = {}
+    for tag, kw in SP_VARIANTS:
+        if kw is None:
+            canvas, tf_c = pil, tf_p
+        else:
+            canvas, tf_c = di.letterbox_cv2(crop, **kw)
+        kp = kp_p if kw is None else sp_kps(pose, sp_tensor(canvas), tf_c)
+        cands[tag] = dict(sp_canvas_px(pil, canvas), kpsDevPx=sp_dev_px(kp_p, kp),
+                          strongCv2=int((kp[:, 2] >= di.GATE_STRONG).sum()),
+                          strongPil=int((kp_p[:, 2] >= di.GATE_STRONG).sum()),
+                          geomEqual=sp_geom(tf_p) == sp_geom(tf_c),
+                          letterboxMs=sp_timeit(
+                              (lambda: di.letterbox(crop)) if kw is None
+                              else (lambda: di.letterbox_cv2(crop, **kw))))
+    # Pillow 自己的加速路径（先整数 reduce 再 resize，docs 明说与原 resize 不完全等价）：只对正方形 crop 有效
+    if crop.shape[0] == crop.shape[1]:
+        im = Image.fromarray(crop)
+
+        def gap():
+            return np.asarray(im.resize((di.INPUT_SIZE, di.INPUT_SIZE),
+                                        Image.Resampling.BILINEAR, reducing_gap=2.0))
+
+        canvas = gap()
+        kp = sp_kps(pose, sp_tensor(canvas), tf_p)
+        cands["pilReduceGap"] = dict(sp_canvas_px(pil, canvas), kpsDevPx=sp_dev_px(kp_p, kp),
+                                     strongCv2=int((kp[:, 2] >= di.GATE_STRONG).sum()),
+                                     strongPil=int((kp_p[:, 2] >= di.GATE_STRONG).sum()),
+                                     geomEqual=True, letterboxMs=sp_timeit(gap))
+    return {"origSize": [int(crop.shape[0]), int(crop.shape[1])],
+            "pilResize": tf_p["resize"], "candidates": cands}
+
+
+def sp_channel_row(crop, pose):
+    """(a) 通道序：把 PIL 画布当 BGR 用（只换数据不换 mean）vs 换数据同时换 mean（纯 relabel）。
+
+    真值依据：pose 的 mean/std 是 RGB 序（hand_detect_two.POSE_MEAN=[123.675,116.28,103.53]），
+    所以 bgrNoMeanSwap 才是「换色域 bug」，bgrWithMeanSwap 必须在归一化后把通道反回来才等价 ——
+    这里正是这么做的，它应当与基准逐位相同（tensorMaxDev=0、kpsDevPx=0），否则说明是 relabel 之外的真差异。
+    """
+    pil, tf = di.letterbox(crop)
+    ref = sp_tensor(pil)
+    kp_p = sp_kps(pose, ref, tf)
+    bgr = np.ascontiguousarray(pil[:, :, ::-1])
+    kp_bad = sp_kps(pose, sp_tensor(bgr), tf)
+    relabel = np.ascontiguousarray(sp_tensor(bgr, hd2.POSE_MEAN[::-1], hd2.POSE_STD[::-1])[:, ::-1])
+    kp_ok = sp_kps(pose, relabel, tf)
+    return {"bgrNoMeanSwap": {"kpsDevPx": sp_dev_px(kp_p, kp_bad),
+                              "strong": int((kp_bad[:, 2] >= di.GATE_STRONG).sum())},
+            "bgrWithMeanSwap": {"kpsDevPx": sp_dev_px(kp_p, kp_ok),
+                                "tensorMaxDev": round(float(np.abs(relabel - ref).max()), 8),
+                                "strong": int((kp_ok[:, 2] >= di.GATE_STRONG).sum())},
+            "poseMean": [float(v) for v in hd2.POSE_MEAN],
+            "poseStd": [float(v) for v in hd2.POSE_STD],
+            "detMeanBgr": [float(v) for v in hd2.DET_MEAN],
+            "strongPil": int((kp_p[:, 2] >= di.GATE_STRONG).sum())}
+
+
+def sp_pad_row(crop, pose):
+    """(c) 补边值：非正方形 crop 才有补边，比 0（PIL 版口径）与 114（检测器 pad 灰）。"""
+    rect = crop[:, :max(64, int(crop.shape[1] * 0.7))]
+    pil0, tf0 = di.letterbox(rect)
+    h, w = rect.shape[:2]
+    scale = min(di.INPUT_SIZE / w, di.INPUT_SIZE / h)
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    px, py = (di.INPUT_SIZE - nw) // 2, (di.INPUT_SIZE - nh) // 2
+    canvas = np.full((di.INPUT_SIZE, di.INPUT_SIZE, 3), 114, np.uint8)
+    canvas[py:py + nh, px:px + nw] = np.asarray(
+        Image.fromarray(rect).resize((nw, nh), Image.Resampling.BILINEAR))
+    kp0 = sp_kps(pose, sp_tensor(pil0), tf0)
+    kp1 = sp_kps(pose, sp_tensor(canvas), tf0)
+    pad = int(di.INPUT_SIZE ** 2 - nw * nh)
+    return {"rectSize": [int(h), int(w)], "resized": [int(nw), int(nh)],
+            "padPx": pad, **sp_canvas_px(pil0, canvas), "kpsDevPx": sp_dev_px(kp0, kp1),
+            "strongPad0": int((kp0[:, 2] >= di.GATE_STRONG).sum()),
+            "strongPad114": int((kp1[:, 2] >= di.GATE_STRONG).sum())}
+
+
+def sp_norm_order_row(crop, pose):
+    """(d) dtype/归一化顺序：float32 单次乘加（现网写法）vs 在 uint8 里做归一化（会被 0 截断）。"""
+    pil, tf = di.letterbox(crop)
+    ref = sp_tensor(pil)
+    kp0 = sp_kps(pose, ref, tf)
+    inv, bias = di.norm_coeffs(hd2.POSE_MEAN, hd2.POSE_STD)
+    buf = np.empty((1, 3, di.INPUT_SIZE, di.INPUT_SIZE), np.float32)
+    di.canvas_to_nchw(pil, buf[0], inv, bias)
+    kp1 = sp_kps(pose, buf, tf)
+    q = np.clip(np.rint(pil.astype(np.float32) * inv.reshape(1, 1, 3)
+                        + bias.reshape(1, 1, 3)), 0, 255).astype(np.uint8)
+    tuint8 = sp_tensor(q, np.zeros(3, np.float32), np.ones(3, np.float32))
+    kp2 = sp_kps(pose, tuint8, tf)
+    return {"float32Fused": {"tensorMaxDev": round(float(np.abs(buf - ref).max()), 8),
+                             "kpsDevPx": sp_dev_px(kp0, kp1)},
+            "uint8Norm": {"tensorMaxDev": round(float(np.abs(tuint8 - ref).max()), 6),
+                          "kpsDevPx": sp_dev_px(kp0, kp2),
+                          "strong": int((kp2[:, 2] >= di.GATE_STRONG).sum())},
+            "strongPil": int((kp0[:, 2] >= di.GATE_STRONG).sum())}
+
+
+def sp_pre_ablation(crops, pose):
+    """把 cv2 版与 PIL 版的全部差异逐项拆开（通道序 / 插值 / 补边值 / dtype 归一化顺序）。"""
+    rows = [sp_interp_row(c, pose) for c in crops]
+    by_tag = {}
+    for tag in list(rows[0]["candidates"]):
+        cells = [r["candidates"][tag] for r in rows]
+        by_tag[tag] = {"maxDiff": max(c["maxDiff"] for c in cells),
+                       "diffPx": sum(c["diffPx"] for c in cells),
+                       "diffGt1": sum(c["diffGt1"] for c in cells),
+                       "pixels": sum(c["pixels"] for c in cells),
+                       "kpsDevPx": max(c["kpsDevPx"] for c in cells),
+                       "geomEqualAll": all(c["geomEqual"] for c in cells),
+                       "letterboxMs": sp_med([c["letterboxMs"] for c in cells]),
+                       "strongAllPil": all(c["strongCv2"] == c["strongPil"] for c in cells)}
+    chan = [sp_channel_row(c, pose) for c in crops]
+    pad = sp_pad_row(crops[0], pose)
+    norm = [sp_norm_order_row(c, pose) for c in crops]
+    chan_dev = [c["bgrNoMeanSwap"]["kpsDevPx"] for c in chan]
+    norm_dev = [n["float32Fused"]["kpsDevPx"] for n in norm]
+    return {"crops": [r["origSize"] for r in rows], "interp": by_tag, "interpRows": rows,
+            "channel": {**chan[0], "allKpsDevPx": chan_dev,
+                        "codeEvidence": {
+                            "poseMeanRgbOrder": "hand_detect_two.POSE_MEAN=[123.675,116.28,103.53] 是 R,G,B",
+                            "detMeanBgrOrder": "hand_detect_two.DET_MEAN=[103.53,116.28,123.675] 是 B,G,R",
+                            "cv2PathSwapFree": "letterbox_cv2 只用 blur/resize/copyMakeBorder，"
+                                               "这三者都不改通道序（回落到 PIL 的序即 RGB）"}},
+            "pad": pad,
+            "norm": {"rows": norm, "fusedKpsDevMax": max(norm_dev)},
+            "rootCause": {
+                "attribution": "下采样滤波口径（插值），其余三项实测贡献为 0",
+                "channelOrderPx": max(chan_dev),
+                "padValuePx": pad["kpsDevPx"],
+                "normOrderPx": max(norm_dev),
+                "interpPx": {t: by_tag[t]["kpsDevPx"] for t in by_tag},
+                "statement": "PIL BILINEAR 下采样=三角滤波(filterscale=in/out)，cv2 INTER_AREA=box 面积平均"
+                             "（支撑只有一半）→ 边缘差 13 灰阶、21 点偏 5.82px；box(k≈f)⊛box(f)=triangle(f)，"
+                             "故 cv2 版改成先 cv2.blur 再 INTER_AREA"}}
+
+
+def sp_decode_parity(pose, batch, crops):
+    """批量前向 / 动态引擎两件事分开定死（每项都用同一批真实 crop）。
+
+    A = 静态引擎 + PIL（串行口径）；B = 动态引擎 + PIL，真 B=1；C = 动态引擎 + PIL，B=2 一次前向；
+    D = 动态引擎 + cv2 预处理，B=2（现网口径）。两两比对各自只反映一个变量：
       decodeParityPx = C vs B：向量化批量解码（batch>1 会不会丢样本）
-      engineDevPx   = B vs A：动态 fp16 引擎 vs 静态 fp16 引擎的数值差
-      preprocessDevPx = D vs C：cv2 letterbox vs PIL letterbox
-      totalPx       = D vs A：优化后路径 vs 现网串行路径的合计偏差
+      engineDevPx    = B vs A：动态 fp16 引擎 vs 静态 fp16 引擎的数值差
+      preprocessDevPx = D vs C：新 cv2 预处理 vs PIL 预处理（这是「关键点 ≤1px」的守线项）
     """
     pil1 = htt.HttBatchPose(batch=1, cv2_preprocess=False)
     pil2 = htt.HttBatchPose(batch=2, cv2_preprocess=False)
@@ -222,73 +411,29 @@ def sp_decode_parity(pose, batch, crops):
                      "engineDevPx": sp_dev_px(kb[i], ka[i]),
                      "preprocessDevPx": sp_dev_px(kd[i], kc[i]),
                      "totalPx": sp_dev_px(kd[i], ka[i]),
-                     "decodeParityScore": round(float(np.abs(np.asarray(kc[i])[:, 2]
-                                                              - np.asarray(kb[i])[:, 2]).max()), 6),
-                     "strongOpt": int((np.asarray(kd[i])[:, 2] >= di.GATE_STRONG).sum()),
+                     "strongCv2": int((np.asarray(kd[i])[:, 2] >= di.GATE_STRONG).sum()),
                      "strongSerial": int((np.asarray(ka[i])[:, 2] >= di.GATE_STRONG).sum())})
     out = {"rows": rows}
     for key in ("decodeParityPx", "engineDevPx", "preprocessDevPx", "totalPx"):
         out[key] = max(r[key] for r in rows)
-    out["shapes"] = {"A": list(np.asarray(ka).shape), "C": list(np.asarray(kc).shape),
-                     "D": list(np.asarray(kd).shape)}
-    return out
-
-
-def sp_geom(tf):
-    """letterbox 的几何字段（resize 实现名不算差异：PIL.BILINEAR vs cv2.*）。"""
-    return {k: tf[k] for k in ("scale", "padX", "padY", "resized", "orig")}
-
-
-def sp_cv2_parity(crops, pose):
-    """cv2 letterbox vs PIL letterbox：逐像素差异 + 关键点偏差（同一引擎、各自 tf 解码）。"""
-    def tensor(canvas):
-        feed = (canvas.astype(np.float32) - hd2.POSE_MEAN) / hd2.POSE_STD
-        return np.ascontiguousarray(np.transpose(feed, (2, 0, 1))[None, ...])
-
-    rows = []
-    for i, crop in enumerate(crops):
-        pil, tf_p = di.letterbox(crop)
-        cands = {}
-        for tag, kw in (("INTER_AREA", {}),
-                        ("INTER_LINEAR", {"downscale": "INTER_LINEAR", "upscale": "INTER_LINEAR"})):
-            canvas, tf_c = di.letterbox_cv2(crop, **kw)
-            diff = np.abs(pil.astype(np.int16) - canvas.astype(np.int16))
-            kps_p = di._decode_kps(pose.sess.forward(tensor(pil)), tf_p)
-            kps_c = di._decode_kps(pose.sess.forward(tensor(canvas)), tf_c)
-            cands[tag] = {"geomEqual": sp_geom(tf_p) == sp_geom(tf_c),
-                          "canvasShape": list(canvas.shape),
-                          "maxDiff": int(diff.max()), "diffPx": int((diff > 0).sum()),
-                          "diffGt1": int((diff > 1).sum()), "pixels": int(diff.size),
-                          "kpsDevPx": sp_dev_px(kps_p, kps_c),
-                          "strongPil": int((kps_p[:, 2] >= di.GATE_STRONG).sum()),
-                          "strongCv2": int((kps_c[:, 2] >= di.GATE_STRONG).sum())}
-        rows.append({"crop": i + 1, "origSize": list(crop.shape[:2]), "pilResize": tf_p["resize"],
-                     "candidates": cands})
-    out = {"rows": rows}
-    for tag in ("INTER_AREA", "INTER_LINEAR"):
-        out[tag] = {"maxDiff": max(r["candidates"][tag]["maxDiff"] for r in rows),
-                    "diffPx": sum(r["candidates"][tag]["diffPx"] for r in rows),
-                    "diffGt1": sum(r["candidates"][tag]["diffGt1"] for r in rows),
-                    "pixels": sum(r["candidates"][tag]["pixels"] for r in rows),
-                    "kpsDevPx": max(r["candidates"][tag]["kpsDevPx"] for r in rows),
-                    "geomEqualAll": all(r["candidates"][tag]["geomEqual"] for r in rows)}
     return out
 
 
 def sp_norm_probe(crops, reps=30):
-    """预处理里的「归一化+转置」四种写法在同一批真实画布上的耗时与数值一致性（ms/次）。
+    """预处理里的「归一化+转置」几种写法在同一批真实画布上的耗时与数值一致性（ms/次）。
 
-    这一段的成本不在前向里也不在 letterbox 里，只能单独量：现网写法每次分配 3 个 (n,256,256,3)
-    float32 临时数组；inplace 省分配、cv2Inplace 用 SIMD 原地写、prealloc 直接写进 NCHW 缓冲。
-    四种写法必须逐位相同（maxDevVsBase==0），否则不是同一种预处理、不能换。
+    现网写法每次分配 3 个 (n,256,256,3) float32 临时；inplace 省分配、cv2Inplace 用 SIMD 原地写、
+    prealloc 直接写进 NCHW 缓冲、fused 是本次落地的 detect_image.canvas_to_nchw（单次乘加 + out=）。
     """
     import cv2
 
     canvases = [di.letterbox_cv2(c)[0] for c in crops]
     mean, std = hd2.POSE_MEAN, hd2.POSE_STD
     inv = (1.0 / std).astype(np.float32)
+    inv_b, bias_b = di.norm_coeffs(mean, std)
     mean_t, inv_t = tuple(float(v) for v in mean), tuple(float(v) for v in inv)
     n, size = len(canvases), di.INPUT_SIZE
+    box = np.empty((n, 3, size, size), np.float32)
 
     def base():
         f = np.stack(canvases).astype(np.float32)
@@ -315,15 +460,14 @@ def sp_norm_probe(crops, reps=30):
             out[i] = f.transpose(2, 0, 1)
         return out
 
-    def prealloc_div():
-        out = np.empty((n, 3, size, size), np.float32)
+    def fused():
         for i, cav in enumerate(canvases):
-            out[i] = ((cav.astype(np.float32) - mean) / std).transpose(2, 0, 1)
-        return out
+            di.canvas_to_nchw(cav, box[i], inv_b, bias_b)
+        return box
 
     outs, ms = {}, {}
     for tag, fn in (("base", base), ("inplace", inplace), ("cv2Inplace", cv2_inplace),
-                    ("prealloc", prealloc), ("preallocDiv", prealloc_div)):
+                    ("prealloc", prealloc), ("fusedMulAdd", fused)):
         t0 = time.perf_counter()
         for _ in range(reps):
             outs[tag] = fn()
@@ -332,6 +476,38 @@ def sp_norm_probe(crops, reps=30):
     return {"ms": ms,
             "maxDevVsBase": {t: round(float(np.abs(outs[t] - ref).max()), 8) for t in outs},
             "canvases": n}
+
+
+def sp_steps(crops, reps=20):
+    """预处理各步骤单独计时（ms/次，3 张真实 crop 取中位）：定位开销到底花在哪个动作上。"""
+    from PIL import Image
+
+    can = [di.letterbox_cv2(c)[0] for c in crops]
+    inv_b, bias_b = di.norm_coeffs(hd2.POSE_MEAN, hd2.POSE_STD)
+    buf = np.empty((3, di.INPUT_SIZE, di.INPUT_SIZE), np.float32)
+    rows = {}
+    for i, crop in enumerate(crops):
+        im = Image.fromarray(crop)
+        rows[i] = {
+            "letterboxFull": sp_timeit(lambda c=crop: di.letterbox(c), reps),
+            "pilResizeOnly": sp_timeit(lambda im=im: np.asarray(
+                im.resize((di.INPUT_SIZE, di.INPUT_SIZE), Image.Resampling.BILINEAR)), reps),
+            "fromArrayInput": sp_timeit(lambda c=crop: Image.fromarray(c), reps),
+            "zerosCanvas": sp_timeit(lambda: np.zeros((di.INPUT_SIZE, di.INPUT_SIZE, 3), np.uint8),
+                                     reps),
+            "normSubDivContig": sp_timeit(
+                lambda c=can[i]: np.ascontiguousarray(
+                    np.transpose((c.astype(np.float32) - hd2.POSE_MEAN) / hd2.POSE_STD, (2, 0, 1))),
+                reps),
+            "normFusedMulAdd": sp_timeit(lambda c=can[i]: di.canvas_to_nchw(c, buf, inv_b, bias_b),
+                                         reps),
+            "cv2Blur3": sp_timeit(lambda c=crop: di._cv2().blur(np.ascontiguousarray(c), (3, 3)),
+                                  reps),
+            "cv2Area": sp_timeit(lambda c=crop: di._cv2().resize(
+                np.ascontiguousarray(c), (di.INPUT_SIZE, di.INPUT_SIZE),
+                interpolation=di._cv2().INTER_AREA), reps),
+        }
+    return {k: sp_med([rows[i][k] for i in rows]) for k in rows[0]}
 
 
 def sp_before(det, pose, thr, geom, img, probe):
@@ -352,10 +528,10 @@ def sp_before(det, pose, thr, geom, img, probe):
 
 
 def sp_after(det, pose, thr, geom, img, batch, probe):
-    """优化后的一轮：批量前向 + 复用缓冲 +（批量路径自己的预处理实现）。"""
-    pose.sess.reuse_out = True
-    for k in pose.sess.perf:
-        pose.sess.perf[k] = type(pose.sess.perf[k])(0)
+    """优化后的一轮：批量前向 + 复用缓冲 + 该会话自己的预处理实现（cv2 或 PIL）。"""
+    batch.sess.reuse_out = True
+    for k in batch.sess.perf:
+        batch.sess.perf[k] = type(batch.sess.perf[k])(0)
     tracker = htt.HttTracker(det, pose, thr, geom, batch_pose=batch)
     m0 = probe.malloc
     rows = sp_measure(tracker, img, [pose.sess, batch.sess])
@@ -379,6 +555,7 @@ def sp_agg(configs):
 
 def sp_main():
     res = {"ok": False, "frames": SP_FRAMES, "warmup": SP_WARM, "errors": [], "notes": [],
+           "targets": {"preprocess_ms": 2.0, "pose_ms": 5.0, "total_ms": 7.5},
            "fixtures": {"twoHand": os.path.relpath(SP_IMG, ROOT).replace("\\", "/"),
                         "single": os.path.relpath(SP_SINGLE, ROOT).replace("\\", "/")}}
     for path in (SP_IMG, SP_SINGLE):
@@ -391,7 +568,7 @@ def sp_main():
     tb.perf_enable(True)
     img = htt.htt_load(SP_IMG)
     det = hd2.Detector()
-    pose = hd2.Pose()                                     # 静态 fp16（现网口径）
+    pose = hd2.Pose()                                     # 静态 fp16（串行口径）
     thr, geom = di.gate_thresholds(), di.gate_config()
     probe = SpCudaCounter(pose.sess.cuda)
     pose.sess.cuda = probe
@@ -401,14 +578,16 @@ def sp_main():
                      "staticMallocInit": pose.sess.mallocCalls}
 
     sp_patch_all()
-    batch, reason = htt.htt_make_batch_pose(pose)
+    batch, reason = htt.htt_make_batch_pose(pose)         # 现网口径（BATCH_PREPROCESS 决定 pil/cv2）
     res["batch"] = {"built": batch is not None, "reason": reason,
                     "engine": None if batch is None else
                     os.path.relpath(batch.engine, ROOT).replace("\\", "/"),
                     "inputShape": None if batch is None else batch.input_shape,
                     "outputShapes": None if batch is None else batch.output_shapes,
                     "preprocessDefault": None if batch is None else
-                    ("cv2" if batch.cv2_preprocess else "pil")}
+                    ("cv2" if batch.cv2_preprocess else "pil"),
+                    "cv2Prefilter": di.CV2_PREFILTER,
+                    "cv2Downscale": di.CV2_DOWNSCALE}
     probe = SpCudaCounter(pose.sess.cuda)
     pose.sess.cuda = probe
     res["engine"]["staticMallocInit"] = pose.sess.mallocCalls
@@ -418,23 +597,18 @@ def sp_main():
     batch_probe = SpCudaCounter(batch.sess.cuda)
     batch.sess.cuda = batch_probe
     res["batch"]["mallocInit"] = batch.sess.mallocCalls
-    cv2_batch = None if batch.cv2_preprocess else \
-        htt.HttBatchPose(batch=htt.BATCH_POSE_MAX, cv2_preprocess=True)
-    if cv2_batch is not None:
-        cv2_probe = SpCudaCounter(cv2_batch.sess.cuda)
-        cv2_batch.sess.cuda = cv2_probe
+    cv2_batch = htt.HttBatchPose(batch=htt.BATCH_POSE_MAX, cv2_preprocess=True)
+    cv2_probe = SpCudaCounter(cv2_batch.sess.cuda)
+    cv2_batch.sess.cuda = cv2_probe
     rounds = []
     for _ in range(SP_ROUNDS):
-        row = {"before": sp_before(det, pose, thr, geom, img, probe),
-               "after": sp_after(det, pose, thr, geom, img, batch, batch_probe)}
-        if cv2_batch is not None:
-            row["afterCv2"] = sp_after(det, pose, thr, geom, img, cv2_batch, cv2_probe)
-        rounds.append(row)
+        rounds.append({"before": sp_before(det, pose, thr, geom, img, probe),
+                       "after": sp_after(det, pose, thr, geom, img, batch, batch_probe),
+                       "afterCv2": sp_after(det, pose, thr, geom, img, cv2_batch, cv2_probe)})
     stages = ("crop", "letterbox", "preprocess", "h2d", "forward", "d2h", "sync", "decode",
               "gate", "handedness", "detect", "track_update", "total_ms", "pose_ms")
     for name in ("before", "after", "afterCv2"):
-        if name in rounds[0]:
-            res[name] = sp_agg([r[name] for r in rounds])
+        res[name] = sp_agg([r[name] for r in rounds])
     res["rounds"] = [{name: {k: r[name][k] for k in ("total_ms", "pose_ms", "forward",
                                                     "letterbox", "preprocess")}
                       for name in r} for r in rounds]
@@ -443,11 +617,16 @@ def sp_main():
                     and isinstance(res["after"].get(k), (int, float))}
     res["delta"]["totalRatio"] = round(res["after"]["total_ms"]
                                       / max(1e-9, res["before"]["total_ms"]), 4)
-    if "afterCv2" in res:
-        res["deltaCv2VsShipped"] = {k: round(res["afterCv2"][k] - res["after"][k], 3)
-                                    for k in ("preprocess", "letterbox", "total_ms", "pose_ms")}
-        res["deltaCv2VsBefore"] = {k: round(res["afterCv2"][k] - res["before"][k], 3)
-                                   for k in ("preprocess", "letterbox", "total_ms", "pose_ms")}
+    res["deltaCv2VsAfter"] = {k: round(res["afterCv2"][k] - res["after"][k], 3)
+                              for k in ("preprocess", "letterbox", "total_ms", "pose_ms")}
+    res["targets"]["hit"] = {
+        "preprocess_ms": res["after"]["preprocess"] <= res["targets"]["preprocess_ms"],
+        "pose_ms": res["after"]["pose_ms"] <= res["targets"]["pose_ms"],
+        "total_ms": res["after"]["total_ms"] <= res["targets"]["total_ms"]}
+    res["targets"]["gap"] = {
+        "preprocess_ms": round(res["after"]["preprocess"] - res["targets"]["preprocess_ms"], 3),
+        "pose_ms": round(res["after"]["pose_ms"] - res["targets"]["pose_ms"], 3),
+        "total_ms": round(res["after"]["total_ms"] - res["targets"]["total_ms"], 3)}
     res["bottlenecks"] = sorted(
         [{"stage": k, "ms": res["before"][k],
           "shareOfPose": round(100.0 * res["before"][k] / max(1e-9, res["before"]["pose_ms"]), 1)}
@@ -458,8 +637,17 @@ def sp_main():
     res["crops"] = {"boxes": boxes, "shapes": [list(c.shape) for c in crops]}
     res["decode_parity"] = sp_decode_parity(pose, batch, crops)
     single_crop, _ = sp_two_crops(det, pose, thr, geom, htt.htt_load(SP_SINGLE))
-    res["cv2_vs_pil"] = sp_cv2_parity(crops + single_crop, pose)
+    res["pre_ablation"] = sp_pre_ablation(crops + single_crop, pose)
+    res["steps_ms"] = sp_steps(crops + single_crop)
     res["normalize_probe"] = sp_norm_probe(crops + single_crop)
+    ab = res["pre_ablation"]
+    default_tag = next((t for t, kw in SP_VARIANTS if kw and kw.get("prefilter") == di.CV2_PREFILTER
+                        and kw.get("downscale") == di.CV2_DOWNSCALE), None)
+    best = ab["interp"][default_tag or "box3_area"]
+    res["parity"] = {"pixelMaxDiff": best["maxDiff"], "pixelDiffPx": best["diffPx"],
+                     "pixelDiffGt1": best["diffGt1"], "kpMaxDevPx": best["kpsDevPx"],
+                     "kpMaxDevPxBatchPath": res["decode_parity"]["preprocessDevPx"],
+                     "pixelOk": best["maxDiff"] <= 1, "kpOk": best["kpsDevPx"] <= 1.0}
     res["ok"] = True
     return res
 

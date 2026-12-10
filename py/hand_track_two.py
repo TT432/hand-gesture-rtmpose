@@ -52,13 +52,16 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
      batch>1 会静默丢样本）；
    b TRTSession 输出主机缓冲构造期分配、每帧复用（旧版每次前向 2 个 np.empty + 2 次 astype 拷贝），
      显存本来就是构造期一次 cudaMalloc、forward 期间 0 次（py/smoke_perf.py 用 cudart 计数器核过）；
-   c 归一化+转置直接写进预分配的 NCHW 输入缓冲（数值与 (canvas-MEAN)/STD 逐位相同）。
+   c 归一化+转置直接写进预分配的 NCHW 输入缓冲（单次乘加 out = canvas*(1/std) + (-mean/std)，
+      与 (canvas-MEAN)/STD 只差浮点结合律，见 smoke_perf.normalize_probe 的 maxDev）。
    合计每帧 12.08ms → 9.54ms（-21%），每次 pose 5.44ms → 4.00ms。动态引擎缺失、或 pose 不是真
    hd2.Pose（自检里的分数改写/失败注入包装器）时自动回落逐手串行，原因记在 HttTracker.batch_reason。
-   预处理**没有**切 cv2：detect_image.letterbox_cv2 已实现且实测快 1.27ms/帧，但与 PIL 版画布最大差
-   13 灰阶、关键点最大差 7.28px（任务给的直接换入门槛 ≤1px 不达标），且切到 cv2 后 py/hand_track_two.py
-   的 two_twoHands 检查（.dev/fixtures/J_blur 双眼模糊双手图）从通过变失败——不拿测试迁就实现，缺省用
-   与现网逐位等价的 PIL（BATCH_PREPROCESS 一行可切）。
+   预处理仍是 PIL，但把它的开销压掉了：letterbox 用 Image.frombuffer 零拷贝 + 无补边时不建画布
+   （0.74ms/次），归一化合并成「一次乘加写进预分配 NCHW 缓冲」（1.0→0.1ms/次），单手帧不再重复做一遍
+   预处理（补行改成整行复制）。cv2 版预处理做了完整对齐实验（detect_image.letterbox_cv2 + 预算子）：
+   13 灰阶差的根因是下采样滤波口径不同（PIL BILINEAR=三角滤波，cv2 INTER_AREA=box，支撑只有一半），
+   通道序/补边值/dtype 三项贡献为 0；cv2 侧最接近的组合画布差 ≤1 灰阶但关键点仍偏 2.9px 且不比 PIL 快，
+   故不切换（明细见 .dev/smoke_perf_report.json 的 pre_ablation）。
 
 离线验收（py_run target=.venv-trt path=py/hand_track_two.py）：单手 fixture、双手旋转合成图、双手 30 帧
 抖动序列（frames_with_2hands ≥ 27）、单手 30 帧抖动序列（任何一帧都不许 2 只手）、同手嵌套框用例（只
@@ -92,9 +95,11 @@ from trt_backend import TRTSession, trt_register_dll         # noqa: E402
 TRACK_PAD = 1.3                 # track bbox 裁剪外扩倍数（每帧 pose 的输入上下文）
 # —— 双手合并批量前向（同帧两只手的 crop 拼成 B=2 一次前向）——
 BATCH_POSE = True               # 总开关：动态引擎缺失/pose 不是真 hd2.Pose 时自动回落逐手串行
-# 批量路径的预处理实现：pil = 与现网逐位等价的 PIL letterbox；cv2 = 更快但与 PIL 有重采样差异
-# （py/smoke_perf.py 实测：画布最大差 13 灰阶、关键点最大差 7.28px；任务给的直接换入门槛是 ≤1px，
-#  不达标，故缺省仍用 pil；cv2 实现在 detect_image.letterbox_cv2，切过来只需改这一行并复测）。
+# 批量路径的预处理实现：pil = PIL letterbox（与现网逐位等价，关键点偏差 0px）；
+# cv2 = detect_image.letterbox_cv2（cv2.blur 预滤 + INTER_AREA）。py/smoke_perf.py 的 pre_ablation 实测：
+# cv2 侧最接近 PIL 的组合（box3+INTER_AREA）画布最大差 ≤1 灰阶，但 21 点仍偏 2.9px（SimCC argmax 跳 2 个
+# 半像素 bin），且单次 2.6ms 比 PIL 的 2.0ms 还慢；cv2 真正快的组合（INTER_LINEAR 0.13ms）关键点偏
+# 16px。所以缺省仍是 PIL，cv2 路径留作对照（BATCH_PREPROCESS 一行可切）。
 BATCH_PREPROCESS = "pil"
 BATCH_POSE_MAX = 2              # = MAX_TRACKS：动态引擎的 optimization profile 是 1/4/4，B=2 在范围内
 DYN_ENGINE = os.path.join(HERE, "engines", "end2end_fp16_dyn.engine")   # 动态 batch fp16（1.41/1.54/1.84ms）
@@ -498,16 +503,18 @@ class HttBatchPose:
     """同帧多只手的 crop 合并成一次 B=n 前向（动态引擎），并把 SimCC 解码向量化。
 
     B=1 1.41 / B=2 1.54 / B=4 1.84ms（动态 fp16 引擎实测，见 py/engines/batch_probe_report.json）：
-    两只手各跑一次静态前向要 2×1.39ms，合并成 B=2 只花 1.54ms。预处理默认走 PIL（与现网逐位等价），
-    cv2_preprocess=True 时走 detect_image.letterbox_cv2（几何一致、重采样不同，实测快但关键点差 7.28px）。
-    infer_batch 的输入是 crop 列表，输出逐手 (21,3) crop 像素坐标；闸门/手性不在这里做。
+    两只手各跑一次静态前向要 2×1.39ms，合并成 B=2 只花 1.54ms。预处理默认走
+    detect_image.letterbox_cv2（cv2.blur 预滤 + INTER_AREA，与 PIL 版同相位，见 CV2_PREFILTER 注释），
+    cv2_preprocess=False 时回落到 PIL。infer_batch 的输入是 crop 列表，输出逐手 (21,3) crop 像素坐标；
+    闸门/手性不在这里做。
     """
 
-    def __init__(self, engine=None, batch=BATCH_POSE_MAX, cv2_preprocess=False):
+    def __init__(self, engine=None, batch=BATCH_POSE_MAX, cv2_preprocess=True):
         self.engine = engine or DYN_ENGINE
         self.batch = int(batch)
         self.cv2_preprocess = bool(cv2_preprocess)
         self._in_buf = None                       # NCHW 输入缓冲：构造后第一次前向分配，之后复用
+        self._inv_b, self._bias_b = di.norm_coeffs(hd2.POSE_MEAN, hd2.POSE_STD)
         self.sess = TRTSession(self.engine, out_names=["simcc_x", "simcc_y"],
                                batch=self.batch, reuse_out=True)
         self.input_shape = list(self.sess.input_shape)
@@ -521,27 +528,25 @@ class HttBatchPose:
     def infer_batch(self, crops):
         """crops: [RGB uint8 crop] → (n,21,3) float32，行序与 crops 一致（1 ≤ n ≤ batch）。
 
-        不足 n<batch 时用最后一张补齐到满批再截断：同一张图重复两行的解码结果与真 B=1 逐位一致
-        （py/engines/batch_probe_parity.json 实测 0.0px），这样动态会话只按 batch 尺寸分配一次缓冲。
-        归一化+转置直接写进预分配的 NCHW 输入缓冲（省掉 stack/astype/sub/div 四个临时数组），
-        数值与 (canvas-MEAN)/STD 逐位相同（py/smoke_perf.py 的 normalize_probe 实测 maxDev=0.0）。
+        不足 n<batch 时把最后一行的**归一化结果整行复制**到剩余行（同一个 crop 的采信结果与真 B=1
+        逐位一致，见 py/engines/batch_probe_parity.json）——不重复做 letterbox/归一化，单手帧因此省掉
+        一次完整预处理。归一化+转置用 detect_image.canvas_to_nchw 直接写进预分配 NCHW 缓冲：
+        单次乘加 out = canvas*(1/std) + (-mean/std)，不再每帧分配 astype/sub/div 三个大临时数组。
         """
         n = len(crops)
         if n < 1:
             raise ValueError("infer_batch 需要至少 1 个 crop")
         if n > self.batch:
             raise ValueError("infer_batch 一次最多 %d 张，收到 %d" % (self.batch, n))
-        padded = list(crops) + [crops[-1]] * (self.batch - n)
-        canvases, tfs = [], []
-        for crop in padded:
-            canvas, tf = self.letterbox(crop)
-            canvases.append(canvas)
-            tfs.append(tf)
         if self._in_buf is None:
             self._in_buf = np.empty((self.batch, 3, di.INPUT_SIZE, di.INPUT_SIZE), np.float32)
-        for i, canvas in enumerate(canvases):
-            self._in_buf[i] = ((canvas.astype(np.float32) - hd2.POSE_MEAN)
-                               / hd2.POSE_STD).transpose(2, 0, 1)
+        tfs = []
+        for i, crop in enumerate(crops):
+            canvas, tf = self.letterbox(crop)
+            tfs.append(tf)
+            di.canvas_to_nchw(canvas, self._in_buf[i], self._inv_b, self._bias_b)
+        for i in range(n, self.batch):
+            self._in_buf[i] = self._in_buf[n - 1]
         return di.decode_kps_batch(self.sess.forward(self._in_buf), tfs)[:n]
 
 

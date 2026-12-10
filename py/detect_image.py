@@ -103,7 +103,14 @@ def ensure_model(models_dir=None, download=True):
 
 
 def letterbox(img_rgb):
-    """纯 Pillow letterbox 到 INPUT_SIZE 正方形，返回 RGB uint8 画布与反变换参数。"""
+    """纯 Pillow letterbox 到 INPUT_SIZE 正方形，返回 RGB uint8 画布与反变换参数。
+
+    四边补边量为 0 时（正方形 crop 的常见情形）直接返回 resize 结果，不建 np.zeros 画布也不做整块赋值。
+    试过的两条更激进的路都不划算，实测记在 py/smoke_perf.py 的 steps_ms：
+      · Image.frombuffer 换成 fromarray（想省掉输入拷贝）：Pillow 的 RGB raw 通路仍会复制，
+        letterboxFull 2.59ms vs fromarray 0.57 + resize 1.91 = 2.49ms，反而更慢，故留 fromarray；
+      · cv2 重采样替代 Pillow：见 CV2_* 常量注释（等价保真度下不比 PIL 快）。
+    """
     import numpy as np
     from PIL import Image
 
@@ -112,15 +119,31 @@ def letterbox(img_rgb):
     nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
     resized = np.asarray(Image.fromarray(img_rgb).resize((nw, nh), Image.Resampling.BILINEAR))
     pad_x, pad_y = (INPUT_SIZE - nw) // 2, (INPUT_SIZE - nh) // 2
-    canvas = np.zeros((INPUT_SIZE, INPUT_SIZE, 3), dtype=np.uint8)
-    canvas[pad_y:pad_y + nh, pad_x:pad_x + nw] = resized[:, :, :3]
+    right, bottom = INPUT_SIZE - nw - pad_x, INPUT_SIZE - nh - pad_y
+    if pad_x or pad_y or right or bottom:
+        canvas = np.zeros((INPUT_SIZE, INPUT_SIZE, 3), dtype=np.uint8)
+        canvas[pad_y:pad_y + nh, pad_x:pad_x + nw] = resized[:, :, :3]
+    else:
+        canvas = resized
     return canvas, {"scale": scale, "padX": int(pad_x), "padY": int(pad_y),
                     "resized": [int(nw), int(nh)], "orig": [int(w), int(h)],
                     "resize": "PIL.BILINEAR"}
 
 
-# cv2 letterbox 的插值口径：下采样用 INTER_AREA（与 PIL BILINEAR 的预滤波口径最接近，实测差异最小），
-# 上采样用 INTER_LINEAR（cv2 的 INTER_AREA 上采样等价于最近邻，会明显掉精度）。
+# —— cv2 letterbox 的重采样口径：复现 PIL.BILINEAR 的滤波相位 ——
+# 通道序：模型侧 mean/std 是 **RGB 序**（hand_detect_two.POSE_MEAN=[123.675,116.28,103.53]、
+# POSE_STD=[58.395,57.12,57.375]，即 mmpose pose pipeline 的 to_rgb=true；检测器的 DET_MEAN=
+# [103.53,116.28,123.675] 才是 BGR 序，对应 to_rgb=false）。cv2 的 BGR 只出现在 imread/cvtColor，
+# resize/blur/copyMakeBorder 都不动通道顺序，所以 cv2 版与 PIL 版天然同序（这里不许加任何换色域）。
+# 插值：PIL 下采样用「支撑域随缩放比展宽再归一化」的三角滤波（Pillow Resample.c：filterscale=in/out，
+# support=1*filterscale，权重=triangle(t/filterscale)），而 cv2 INTER_AREA 是 box 面积平均，
+# box 的支撑只有 triangle 的一半 → 边缘差 13 灰阶。box(k)⊛box(f) 恰好是 triangle(f)，
+# 所以先做 ksize≈f 的 box 预滤波（cv2.blur），再做 INTER_AREA（= box(f) 点采样）以复现 PIL 相位。
+# 实测（py/smoke_perf.py 的 pre_ablation，752/745/605 三张真实 crop）：画布差从 13 灰阶压到 ≤1 灰阶
+# （752/745 两张，diffGt1=0），但 21 点仍偏 2.9px（SimCC argmax 跳 2 个半像素格），且 2.6ms/次比 PIL
+# 的 2.4ms 还慢；cv2 真正快的组合（INTER_LINEAR 0.13ms）关键点偏 16px。故默认仍用 PIL，cv2 留作对照
+# （hand_track_two.BATCH_PREPROCESS 一行可切）。
+CV2_PREFILTER = "box3"      # 下采样前预滤波算子：none / box3 / box5 / boxauto / tri5 / gauss<sigma>
 CV2_DOWNSCALE = "INTER_AREA"
 CV2_UPSCALE = "INTER_LINEAR"
 _CV2 = None
@@ -136,35 +159,93 @@ def _cv2():
     return _CV2
 
 
-def letterbox_cv2(img_rgb, downscale=None, upscale=None):
-    """cv2.resize + cv2.copyMakeBorder 版 letterbox，几何与 PIL 版逐字段一致。
+def cv2_prefilter(cv2, arr, tag, factor):
+    """下采样前的抗混叠预算子：同 dtype、同通道序地返回（只做空间滤波，不换色域）。"""
+    if not tag or tag == "none":
+        return arr
+    if tag == "boxauto":                    # ksize 跟随缩放比：box(f) 的整数近似
+        k = int(round(float(factor)))
+        k = k + 1 if k % 2 == 0 else k
+        return arr if k < 3 else cv2.blur(arr, (k, k))
+    if tag.startswith("box"):
+        k = int(tag[3:] or 3)
+        return arr if k < 3 else cv2.blur(arr, (k, k))
+    if tag == "tri5":                       # PIL 的三角权重按整数延迟取样（1-|t|/f，t=-(n-1)..n-1）
+        import numpy as np
 
-    缩放比例 / 缩放后尺寸 / 居中偏移的算法与 letterbox() 保持同一份（scale=min(256/w,256/h)、
-    round 到整数、pad 取整除法），只有重采样与补边换成 cv2：同样的输入得到同样的 tf 参数，
-    下游 SimCC 解码口径完全不变。缩小走 INTER_AREA、放大走 INTER_LINEAR（见 CV2_* 常量注释）。
+        f = max(1.0, float(factor))
+        n = int(math.ceil(f))
+        taps = np.arange(-n + 1, n, dtype=np.float32)
+        k = np.maximum(0.0, 1.0 - np.abs(taps) / f)
+        k = (k / k.sum()).astype(np.float32)
+        return cv2.sepFilter2D(arr, -1, k.reshape(1, -1), k.reshape(-1, 1))
+    if tag.startswith("gauss"):
+        sigma = float(tag[5:].replace("p", "."))
+        k = int(2 * round(3.0 * sigma) + 1)
+        return cv2.GaussianBlur(arr, (k, k), sigma)
+    raise ValueError("未知预算子 tag：%s" % tag)
+
+
+def letterbox_cv2(img_rgb, downscale=None, upscale=None, prefilter=None):
+    """cv2 版 letterbox：几何与 PIL 版逐字段一致，重采样与之同相位（见 CV2_* 常量注释）。
+
+    缩放比例 / 缩放后尺寸 / 居中偏移的算法与 letterbox() 同一份（scale=min(256/w,256/h)、round 到
+    整数、pad 取整除法），所以 tf 参数逐字段相同，下游 SimCC 解码口径不变。缩小走
+    「cv2.blur(k≈f) → INTER_AREA」= box(f)⊛box(f) = PIL 的 triangle(f)；放大走 INTER_LINEAR
+    （PIL 上采样就是 triangle(1)）。补边值 0，与 PIL 版 np.zeros 画布一致；四边补边量全为 0 时
+    （正方形 crop 的常见情形）直接用 resize 结果，省掉一次整块拷贝。
     """
     import numpy as np
 
     cv2 = _cv2()
-    h, w = img_rgb.shape[:2]
+    arr = np.asarray(img_rgb)
+    h, w = arr.shape[:2]
     scale = min(INPUT_SIZE / w, INPUT_SIZE / h)
     nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
-    interp = (downscale if (nw < w or nh < h) else upscale) or \
-             (CV2_DOWNSCALE if (nw < w or nh < h) else CV2_UPSCALE)
-    resized = cv2.resize(np.ascontiguousarray(img_rgb[:, :, :3]), (nw, nh),
-                         interpolation=getattr(cv2, interp))
+    down = nw < w or nh < h
+    interp = (downscale or CV2_DOWNSCALE) if down else (upscale or CV2_UPSCALE)
+    src = arr[:, :, :3] if (arr.ndim == 3 and arr.shape[2] > 3) else arr
+    if not src.flags["C_CONTIGUOUS"]:
+        src = np.ascontiguousarray(src)
+    if down:
+        src = cv2_prefilter(cv2, src, CV2_PREFILTER if prefilter is None else prefilter,
+                            max(w / float(nw), h / float(nh)))
+    resized = cv2.resize(src, (nw, nh), interpolation=getattr(cv2, interp))
     pad_x, pad_y = (INPUT_SIZE - nw) // 2, (INPUT_SIZE - nh) // 2
-    canvas = cv2.copyMakeBorder(resized, pad_y, INPUT_SIZE - nh - pad_y,
-                                pad_x, INPUT_SIZE - nw - pad_x,
-                                cv2.BORDER_CONSTANT, value=(0, 0, 0))
-    if canvas.shape[:2] != (INPUT_SIZE, INPUT_SIZE):        # 补边量取整后被丢掉的行列，右下补齐
-        canvas = cv2.copyMakeBorder(canvas, 0, INPUT_SIZE - canvas.shape[0],
-                                    0, INPUT_SIZE - canvas.shape[1],
+    right, bottom = INPUT_SIZE - nw - pad_x, INPUT_SIZE - nh - pad_y
+    if pad_x or pad_y or right or bottom:
+        canvas = cv2.copyMakeBorder(resized, pad_y, bottom, pad_x, right,
                                     cv2.BORDER_CONSTANT, value=(0, 0, 0))
-    return np.ascontiguousarray(canvas), {
+    else:
+        canvas = resized
+    return canvas, {
         "scale": scale, "padX": int(pad_x), "padY": int(pad_y),
         "resized": [int(nw), int(nh)], "orig": [int(w), int(h)],
         "resize": "cv2." + interp}
+
+
+def norm_coeffs(mean, std):
+    """(canvas - mean)/std 合并成单次乘加的系数：out = canvas*inv + bias，形状 (3,1,1) 便于广播。"""
+    import numpy as np
+
+    inv = (1.0 / np.asarray(std, dtype=np.float32)).astype(np.float32)
+    bias = (-np.asarray(mean, dtype=np.float32) * inv).astype(np.float32)
+    return inv.reshape(-1, 1, 1), bias.reshape(-1, 1, 1)
+
+
+def canvas_to_nchw(canvas, out_row, inv_b, bias_b):
+    """HWC uint8 画布 → 预分配的 (3,256,256) float32 行：out = canvas*inv + bias，零大数组分配。
+
+    直接拿 uint8 的 transpose 视图乘进 float32 目标行（np.multiply 的 out= 允许输入/输出不同 dtype），
+    既有实现是 (canvas.astype(np.float32) - mean) / std，每帧分配 3 个 (256,256,3) float32 临时数组。
+    乘加与「先减后除」只差浮点结合律（量级 1e-5，见 smoke_perf.normalize_probe 的 maxDev）。
+    第二个 `+= bias` 是原地操作，不新增缓冲。
+    """
+    import numpy as np
+
+    np.multiply(canvas.transpose(2, 0, 1), inv_b, out=out_row)
+    out_row += bias_b
+    return out_row
 
 
 def decode_kps_batch(outs, tfs):
