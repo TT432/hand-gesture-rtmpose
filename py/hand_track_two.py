@@ -84,7 +84,7 @@ IOU_LINK = 0.30                 # 检测框与 track 关联阈值
 IOU_DEDUPE = 0.30               # 两框 IoU ≥ 0.30 → 同一只手
 CONTAIN_DEDUPE = 0.80           # 交集 / 小框面积 ≥ 0.80（小框被大框包含）→ 同一只手
 # 廉价几何预筛：宽高比。设计值 0.4~2.5；下限放到 0.35 是因为 canonic 单手 fixture
-# tests/fixtures/hand.png 里那只竖直手的检测框实测 207x522 px（aspect 0.3961，见
+# py/fixtures/hand.png 里那只竖直手的检测框实测 207x522 px（aspect 0.3961，见
 # .dev/hand_track_two_report.json 里该用例的 pregate 丢弃记录），卡 0.4 会把真手挡在 pose 之前。
 ASPECT_RANGE = (0.35, 2.5)
 MIN_SIDE_FRAC = 0.08            # 廉价几何预筛：最长边 ≥ 画面短边的 8%
@@ -97,7 +97,7 @@ PREGATE_MIN_AREA = 0.0008
 # 只在「已有 2 个有效 track」时保持 0.07，防止满员时被低分伪框顶掉。
 SPAWN_SCORE_THR = 0.05
 FULL_SCORE_THR = hd2.DET_SCORE_THR
-SINGLE = os.path.join(ROOT, "tests", "fixtures", "hand.png")
+SINGLE = os.path.join(HERE, "fixtures", "hand.png")
 TWO = os.path.join(ROOT, ".dev", "fixtures", "J_blur_880x660_s85_120_rot.png")   # 既有旋转双手合成图
 EDGES = os.path.join(ROOT, ".dev", "fixtures", "hand_two_edges_1280x720.png")     # 中性灰底双手图
 EDGES_TRUTH = os.path.join(ROOT, ".dev", "hand_two_edges_truth.json")

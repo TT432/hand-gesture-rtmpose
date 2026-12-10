@@ -14,7 +14,7 @@ import urllib.request
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IMG_DEFAULT = os.path.join(ROOT, "tests", "fixtures", "hand.png")
+IMG_DEFAULT = os.path.join(ROOT, "py", "fixtures", "hand.png")
 MODELS_DIR = os.path.join(ROOT, "py", "models")
 SDK_INDEX = "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/"
 DIRECT_ZIP = ("rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320.zip")
@@ -271,21 +271,34 @@ def compute_metrics(kps):
     return out
 
 
-# —— 解剖学闸门（fail-closed）：数值口径见 py/README-gate.md ——
+# —— 解剖学闸门：硬条件 + 几何比值（弱证据） ——
+# 硬条件（必须满足）：kpsScoreMean ≥ 0.30、21 点全部落在画面内并留 5% 余量、bbox 面积占比在
+# [min_area_ratio, max_area_ratio]。几何比值 chainOverPalm / tipSpreadOverPalm 降级为**弱证据**：只有
+# 低置信（kpsScoreMean < GATE_WEAK_GEO_SCORE）时才参与否决，高置信手一律不看这两项。
+# 设计依据：这套几何闸门原本用于「整帧喂 Top-Down 模型时事后识别幻觉手」；双手栈里 pose 只跑在检测器
+# 给的框或 track 的框上，幻觉手来源消失，故比值不能再当硬门槛。
 GATE_MIN_SCORE_DEFAULT = 0.5      # 框级置信度 = 21 点峰值均值（本模型无 bbox head）
 GATE_KPS_MIN_DEFAULT = 0.35       # 单点最低峰值
-GATE_CHAIN_RANGE = (0.55, 1.35)   # 中指链长 / 掌尺度
 GATE_STRONG = 0.3
-# 几何 / 弱手阈值改为 py/config.json 驱动（不再写死在代码里），缺省值 = 原常量：
+GATE_KPS_MEAN_MIN = 0.30         # 硬条件：21 点峰值均值（同 hand_detect_two.GATE_KPS_MEAN）
+# 硬条件：21 点必须落在画面内，边上留 5% 画面尺寸的越界容差（贴边/半只手出画是真实现象，
+# .dev/fixtures/hand_two_edges_1280x720.png 的双手就压着边框）；越出容差的点只可能来自幻觉手。
+GATE_FRAME_MARGIN = 0.05
+GATE_WEAK_GEO_SCORE = 0.45       # 低于它才让几何比值参与否决
+GATE_WEAK_CHAIN_RANGE = (0.25, 1.60)   # 弱证据：中指链长 / 掌尺度
+GATE_WEAK_TIP_SPREAD = 0.25            # 弱证据：指尖最大间距 / 掌尺度
+# 几何 / 弱手阈值改为 py/config.json 驱动（数值不改，缺省值 = 原常量）：
 #   min_area_ratio 0.005 / max_area_ratio 0.60：真手 6.46%(33) ~ 34.53%(1402)，空场景帧 2.25%，
 #     sunglasses 0.0%（21 点共线成一条竖线、宽度 0）→ 下限只用于挡退化框，不抬高。
-#   min_tip_spread 0.45：真手 0.88(784) ~ 2.14(33)，sunglasses 0.03（无指尖展开）；
-#     空场景帧 28.39（方向相反、不可分），故这条不作为拦负样本的手段。
 #   weak_min_score 0.30：空场景两次各 45 帧里，几何合格帧的 bboxScore 上限 0.2421 / 0.182
 #     （全帧上限 0.3039 那帧几何不过，被硬闸门挡掉），真手裁剪 0.3778 / 正样本 0.5082 → 0.30 落在这段空档。
+#   min_tip_spread 0.45：仍保留在 config 里可读，但弱证据路径改用 GATE_WEAK_TIP_SPREAD(0.25)——
+#     实测正样本张开手 0.8996、平面内握拳 0.4408、透视握拳 0.5457，0.45 会把两种握拳误杀。
 GATE_GEOM_DEFAULT = {"min_area_ratio": 0.005, "max_area_ratio": 0.60,
                      "min_tip_spread": 0.45, "weak_min_score": 0.30}
-GATE_SOFT_PREFIX = ("bboxScore", "kpsScoreMin")   # 只挡分数的软闸门，几何闸门一律硬
+GATE_SOFT_RULES = ("bboxScore", "kpsScoreMin")   # 只挡分数的软闸门；其余规则都是硬条件或弱证据
+GATE_RULE_NAMES = ("bboxScore", "kpsScoreMin", "kpsScoreMean", "kpsOutsideFrame",
+                   "areaOverFrame", "chainOverPalm", "tipSpreadOverPalm")
 GATE_GEOM_KEYS = tuple(GATE_GEOM_DEFAULT)
 _GATE_GEOM = None        # 最近一次 gate_config 结果（只读引用兼容）
 _GATE_GEOM_CACHE = {}    # (配置文件绝对路径, mtime_ns, 覆盖值元组) -> geom
@@ -293,7 +306,7 @@ _GATE_OVERRIDES = None   # 进程级显式覆盖：DemoApp(cfg) 构造时写入�
 
 
 def gate_metrics(kps, frame_w, frame_h):
-    """手框置信度 + 解剖学比值；纯数学，不碰会话。kps 为 (21,3) 序列。"""
+    """手框置信度 + 解剖学比值 + 画面内余量；纯数学，不碰会话。kps 为 (21,3) 序列。"""
     pts = [(float(p[0]), float(p[1])) for p in kps]
     scores = [float(p[2]) for p in kps]
     xs = [p[0] for p in pts]
@@ -308,36 +321,69 @@ def gate_metrics(kps, frame_w, frame_h):
     spread = max((_dist(a, b) for i, a in enumerate(tips) for b in tips[i + 1:]), default=0.0)
     area = max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1])
     frame_area = float(max(1, int(frame_w) * int(frame_h)))
+    mx, my = GATE_FRAME_MARGIN * float(frame_w), GATE_FRAME_MARGIN * float(frame_h)
+    out_margin = [i for i, (x, y) in enumerate(pts)
+                  if x < -mx or x > float(frame_w) + mx or y < -my or y > float(frame_h) + my]
     out = {"bbox": [round(v, 2) for v in bbox],
            "bboxScore": round(sum(scores) / len(scores), 4),
            "kpsScoreMean": round(sum(scores) / len(scores), 4),
            "kpsScoreMin": round(min(scores), 4),
            "strongCount": int(sum(1 for s in scores if s >= GATE_STRONG)),
            "palmSpanPx": round(palm, 2), "chainPx": round(chain, 2),
-           "tipSpreadPx": round(spread, 2), "areaOverFrame": round(area / frame_area, 6)}
+           "tipSpreadPx": round(spread, 2), "areaOverFrame": round(area / frame_area, 6),
+           "frameMarginFrac": GATE_FRAME_MARGIN,
+           "frameMarginPx": [round(mx, 2), round(my, 2)],
+           "kpsInsideMargin": not out_margin,
+           "kpsOutMarginIdx": out_margin}
     out["chainOverPalm"] = round(chain / palm, 4) if palm > 1e-6 else 0.0
     out["tipSpreadOverPalm"] = round(spread / palm, 4) if palm > 1e-6 else 0.0
     return out
 
 
-def gate_reasons(m, min_score, kps_min, geom=None, overrides=None):
-    """返回未通过的条件列表；空列表 = 通过。任一条不满足即丢弃（fail-closed）。"""
+def gate_rules(m, min_score, kps_min, geom=None, overrides=None):
+    """逐条规则求值：返回 [{"rule", "kind", "detail"}]，kind ∈ soft / hard / weak(几何弱证据)。
+
+    每条否决都带具体规则名（GATE_RULE_NAMES 之一），便于排障时按规则定位。
+    """
     g = geom or gate_config(overrides=overrides)
-    bad = []
+    hits = []
+
+    def hit(rule, kind, detail):
+        hits.append({"rule": rule, "kind": kind, "detail": detail})
+
     if m["bboxScore"] < float(min_score):
-        bad.append("bboxScore %.4f < %.2f" % (m["bboxScore"], float(min_score)))
+        hit("bboxScore", "soft", "bboxScore %.4f < %.2f" % (m["bboxScore"], float(min_score)))
     if m["kpsScoreMin"] < float(kps_min):
-        bad.append("kpsScoreMin %.4f < %.2f" % (m["kpsScoreMin"], float(kps_min)))
-    lo, hi = GATE_CHAIN_RANGE
-    if not lo <= m["chainOverPalm"] <= hi:
-        bad.append("chainOverPalm %.4f not in [%.2f,%.2f]" % (m["chainOverPalm"], lo, hi))
-    tip_min = float(g["min_tip_spread"])
-    if m["tipSpreadOverPalm"] < tip_min:
-        bad.append("tipSpreadOverPalm %.4f < %.2f" % (m["tipSpreadOverPalm"], tip_min))
+        hit("kpsScoreMin", "soft", "kpsScoreMin %.4f < %.2f" % (m["kpsScoreMin"], float(kps_min)))
+    if m["kpsScoreMean"] < GATE_KPS_MEAN_MIN:
+        hit("kpsScoreMean", "hard",
+            "kpsScoreMean %.4f < %.2f" % (m["kpsScoreMean"], GATE_KPS_MEAN_MIN))
+    if not m.get("kpsInsideMargin", True):
+        mx, my = (m.get("frameMarginPx") or [0.0, 0.0])[:2]
+        hit("kpsOutsideFrame", "hard",
+            "kpsOutsideFrame %d/21 点越出画面 %.0f%% 容差（x 容差 %.1fpx、y 容差 %.1fpx）"
+            % (len(m.get("kpsOutMarginIdx") or []), GATE_FRAME_MARGIN * 100.0, mx, my))
     am, ax = float(g["min_area_ratio"]), float(g["max_area_ratio"])
     if not am <= m["areaOverFrame"] <= ax:
-        bad.append("areaOverFrame %.6f not in [%.3f,%.2f]" % (m["areaOverFrame"], am, ax))
-    return bad
+        hit("areaOverFrame", "hard",
+            "areaOverFrame %.6f not in [%.3f,%.2f]" % (m["areaOverFrame"], am, ax))
+    if m["kpsScoreMean"] < GATE_WEAK_GEO_SCORE:      # 只有低置信手才看几何比值
+        lo, hi = GATE_WEAK_CHAIN_RANGE
+        if not lo <= m["chainOverPalm"] <= hi:
+            hit("chainOverPalm", "weak",
+                "chainOverPalm %.4f not in [%.2f,%.2f]（低置信 %.4f < %.2f 才否决）"
+                % (m["chainOverPalm"], lo, hi, m["kpsScoreMean"], GATE_WEAK_GEO_SCORE))
+        if m["tipSpreadOverPalm"] < GATE_WEAK_TIP_SPREAD:
+            hit("tipSpreadOverPalm", "weak",
+                "tipSpreadOverPalm %.4f < %.2f（低置信 %.4f < %.2f 才否决）"
+                % (m["tipSpreadOverPalm"], GATE_WEAK_TIP_SPREAD,
+                   m["kpsScoreMean"], GATE_WEAK_GEO_SCORE))
+    return hits
+
+
+def gate_reasons(m, min_score, kps_min, geom=None, overrides=None):
+    """返回未通过条件的文本列表；空列表 = 通过。文本以规则名开头。"""
+    return [h["detail"] for h in gate_rules(m, min_score, kps_min, geom, overrides)]
 
 
 def gate_overrides_norm(overrides):
@@ -404,19 +450,32 @@ def gate_config(config_path=None, overrides=None):
 
 
 def gate_verdict(m, min_score, kps_min, geom=None, overrides=None):
-    """分级闸门：几何异常一律丢弃；仅分数不足但框级分数达 weak_min_score 的手保留为弱手。
+    """分级闸门：硬条件（kpsScoreMean / 画面余量 / 面积）与低置信几何异常一律丢弃；
+    仅分数不足（bboxScore / kpsScoreMin）但框级分数达 weak_min_score 的手保留为弱手。
 
-    返回 {"bad", "soft", "hard", "weak", "drop"}：soft = 只挡分数的软闸门，hard = 几何闸门。
-    弱手要求几何全过（链长/间距/面积都在范围内），因此不会与「几何异常」混淆。
+    返回 {"bad", "soft", "hard", "weak", "drop", "rules", "softRules", "hardRules", "weakRules"}：
+    bad/soft/hard 是与旧口径兼容的文本列表（文本以规则名开头），rules 系列是**规则名**列表，
+    按 soft（只挡分数）/ hard（硬条件）/ weak（几何比值弱证据，仅低置信手参与）分类，便于排障。
+    弱手要求没有任何硬条件或弱证据失败，因此不会与「几何异常」混淆。
     """
     g = geom or gate_config(overrides=overrides)
-    bad = gate_reasons(m, min_score, kps_min, g)
-    if not bad:
-        return {"bad": [], "soft": [], "hard": [], "weak": False, "drop": False}
-    soft = [b for b in bad if b.startswith(GATE_SOFT_PREFIX)]
-    hard = [b for b in bad if not b.startswith(GATE_SOFT_PREFIX)]
-    weak = bool(soft) and not hard and m["bboxScore"] >= float(g["weak_min_score"])
-    return {"bad": bad, "soft": soft, "hard": hard, "weak": weak, "drop": not weak}
+    hits = gate_rules(m, min_score, kps_min, g)
+    bad = [h["detail"] for h in hits]
+    soft = [h["detail"] for h in hits if h["kind"] == "soft"]
+    hard = [h["detail"] for h in hits if h["kind"] == "hard"]
+    weak_hits = [h for h in hits if h["kind"] == "weak"]
+    verdict = {"bad": bad, "soft": soft, "hard": hard,
+               "rules": [h["rule"] for h in hits],
+               "softRules": [h["rule"] for h in hits if h["kind"] == "soft"],
+               "hardRules": [h["rule"] for h in hits if h["kind"] == "hard"],
+               "weakRules": [h["rule"] for h in weak_hits], "weak": False, "drop": False}
+    if not hits:
+        return verdict
+    keep_weak = (bool(soft) and not hard and not weak_hits
+                 and m["bboxScore"] >= float(g["weak_min_score"]))
+    verdict["weak"] = bool(keep_weak)
+    verdict["drop"] = not keep_weak
+    return verdict
 
 
 def gate_thresholds(config_path=None):

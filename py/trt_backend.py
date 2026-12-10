@@ -7,8 +7,9 @@
 构造时自行注册 TensorRT DLL 目录（third_party/TensorRT/bin 优先，其次 py/trt_dll_dir.txt 首行）
 并把该目录前置进本进程 PATH；注册（含 cudart 目录）全部早于 import tensorrt，且 add_dll_directory
 返回的句柄由模块级 _DLL_DIR_HANDLES 持有（句柄被回收等于撤销注册）；engine 不存在抛
-TRTEngineMissing、DLL/cudart 缺失抛 TRTDllMissing，两者都是 RuntimeError 子类，异常文本里带具体
-路径与已探测目录，不做静默回落。
+TRTEngineMissing、DLL/cudart 缺失抛 TRTDllMissing、engine 含动态 shape（-1 维）抛 TRTDynamicShape，
+都是 RuntimeError 子类，异常文本里带具体路径与已探测目录，不做静默回落。
+close() 释放本会话的 CUDA 显存（幂等，__del__ 里安全调用）；关闭后再前向会明确报错。
 py/trt_bench.py 与本模块共用同一份实现（bench 只把 run() 换成 forward 计时）。
 """
 import ctypes
@@ -40,6 +41,10 @@ class TRTEngineMissing(TRTBackendMissing):
 
 class TRTDllMissing(TRTBackendMissing):
     """TensorRT python 绑定或 cudart DLL 缺失。"""
+
+
+class TRTDynamicShape(TRTBackendMissing):
+    """engine 含动态 shape（-1 维）：本会话按静态 shape 预分配显存，不做动态绑定。"""
 
 
 def trt_engine_path(backend):
@@ -205,6 +210,10 @@ class TRTSession:
     """
 
     def __init__(self, engine_path, out_names=None, dll_dir=None):
+        self._closed = False
+        self.io, self.outs, self.by_name = [], [], {}
+        self.inp = self.context = self.engine = self.runtime = None
+        self.cuda = None
         path = str(engine_path)
         if not os.path.isabs(path):
             path = os.path.join(ROOT, path)
@@ -225,13 +234,20 @@ class TRTSession:
         self.io, self.by_name = [], {}
         for name, shape, dt_str, is_in in _io_names(self.engine, self.trt):
             dt = _np_dtype(dt_str)
+            dims = [int(d) for d in shape]
+            if any(d < 0 for d in dims):      # 动态 shape：按 -1 算字节数会得到负数
+                raise TRTDynamicShape(
+                    "engine 张量 %s 含动态 shape %s（-1 维）：本会话只支持静态 shape，"
+                    "请用静态引擎（py/trt_build.py 构建时固定输入尺寸）后重试，文件 %s"
+                    % (name, dims, path))
             count = 1
-            for d in shape:
+            for d in dims:
                 count *= d
-            item = {"name": name, "shape": shape, "dtype": dt, "count": count,
+            item = {"name": name, "shape": dims, "dtype": dt, "count": count,
                     "nbytes": count * np.dtype(dt).itemsize, "isInput": is_in}
             ptr = ctypes.c_void_p()
             if self.cuda.cudaMalloc(ctypes.byref(ptr), ctypes.c_size_t(item["nbytes"])) != 0:
+                item["ptr"] = None
                 raise RuntimeError("cudaMalloc failed for " + name)
             item["ptr"] = ptr
             item["addr"] = int(ptr.value or 0)            # set_tensor_address 只收 SupportsInt
@@ -260,13 +276,42 @@ class TRTSession:
         if err != 0:
             raise RuntimeError("%s failed: cudaError %d" % (where, err))
 
+    def close(self):
+        """释放本会话占用的 CUDA 显存并断开引擎/上下文引用；重复调用幂等。
+
+        返回 True = 本次真的释放过，False = 之前已关闭。关闭后 run()/forward() 会明确报错。
+        """
+        if getattr(self, "_closed", False):
+            return False
+        self._closed = True
+        cuda = getattr(self, "cuda", None)
+        for item in getattr(self, "io", None) or []:
+            addr = item.get("addr") or 0
+            if addr and cuda is not None:
+                try:
+                    cuda.cudaFree(ctypes.c_void_p(addr))
+                except Exception:                          # noqa: BLE001 - 关闭阶段不抛
+                    pass
+            item["ptr"] = None
+            item["addr"] = 0
+        self.io, self.outs, self.inp = [], [], None
+        self.context = self.engine = self.runtime = None
+        return True
+
+    def __del__(self):
+        """解释器关闭阶段 ctypes/TRT 可能已失效：任何异常都吞掉，绝不让 GC 抛到外层。"""
+        try:
+            self.close()
+        except BaseException:                              # noqa: BLE001
+            pass
+
     def _launch(self, stream):
         """TRT 11 只留 execute_async_v3；老版本退 enqueue_v3 / execute_v2。"""
         for fn in ("execute_async_v3", "enqueue_v3", "execute_v2"):
             if not hasattr(self.context, fn):
                 continue
-            if fn == "execute_v2":
-                ok = getattr(self.context, fn)([i["ptr"] for i in self.io])
+            if fn == "execute_v2":                         # 老 binding API 收整型地址表
+                ok = getattr(self.context, fn)([i["addr"] for i in self.io])
             else:
                 ok = getattr(self.context, fn)(stream)
             if not ok:
@@ -276,6 +321,8 @@ class TRTSession:
 
     def forward(self, tensor):
         """单张量前向：H2D → execute → D2H → cudaDeviceSynchronize，返回本次输出列表。"""
+        if getattr(self, "_closed", False) or self.inp is None:
+            raise RuntimeError("TRTSession 已关闭（close() 后不能再前向）：%s" % self.engine_path)
         host_in = np.ascontiguousarray(tensor, dtype=self.inp["dtype"])
         if host_in.size != self.inp["count"]:
             raise ValueError("输入尺寸不匹配：engine %s 期望 %d 个元素（shape %s），收到 %d（shape %s）"

@@ -3,7 +3,7 @@
 判据（末行单行 JSON）：
   twoHand  —— .dev/fixtures/hand_two_edges_1280x720.png 跑 3 帧，至少 2 帧凑齐 2 只手，
               且两只手 len(kps21)==21、kpsStrong==21（21 点齐）。
-  singleHand —— tests/fixtures/hand.png（已被删除时回落到 .dev/fixtures 下的手图）跑 3 帧，
+  singleHand —— py/fixtures/hand.png（缺失时回落到 .dev/fixtures 下的手图）跑 3 帧，
               每帧恰好 1 只手；找不到单手图就跳过并写 skipped 原因。
 本脚本不打开摄像头、不建窗口；会话首次前向单独 warmup，不计入用例。
 """
@@ -23,7 +23,7 @@ from trt_backend import trt_register_dll                 # noqa: E402
 STH_FRAMES = 3
 STH_TWO = os.path.join(ROOT, ".dev", "fixtures", "hand_two_edges_1280x720.png")
 STH_SINGLE_CANDIDATES = (
-    os.path.join(ROOT, "tests", "fixtures", "hand.png"),
+    os.path.join(HERE, "fixtures", "hand.png"),
     os.path.join(ROOT, ".dev", "fixtures", "hand.png"),
 )
 
@@ -101,7 +101,7 @@ if single:
                          "handCounts": [f["handCount"] for f in one_frames],
                          "pass": all(f["handCount"] == 1 for f in one_frames)}
 else:
-    res["singleHand"] = {"skipped": "单手图不存在（tests/fixtures/hand.png 已删且 .dev 无留存）",
+    res["singleHand"] = {"skipped": "单手图不存在（py/fixtures/hand.png 与 .dev/fixtures/hand.png 均缺失）",
                          "candidates": [sth_rel(p) for p in STH_SINGLE_CANDIDATES]}
 
 res["ok"] = (bool((res["twoHand"] or {}).get("pass")) or "skipped" in (res["twoHand"] or {})) \
