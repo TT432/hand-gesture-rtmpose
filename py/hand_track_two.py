@@ -603,13 +603,11 @@ def htt_size_close(a, b, tol=PRE_POSE_FAIL_SIZE):
 def htt_pre_pose_dup(cand, gated, failed=(), key="bbox"):
     """送 pose 前的同手抑制判定 → (对照框, 原因串) 或 None。
 
-    gated = 本帧**已过闸门**的候选（规则 1）：与它同手就必然是同一只手的重复框，省掉一次前向是安全的。
-    failed = 本帧跑过 pose 但**被闸门拒绝**的候选（规则 2，任务书里是**可选项**）。跟踪器**不启用**规则 2：
-    frame() 只传 gated，failed 恒为空——实测「吸收高 IoU 失败候选」会让 fast60/fast100 clean 档多出一个
-    track（smoke_fastmotion 的 no_fake_hand_clean 零容忍，59/60 与 57/60），故按任务书「若需要」的字面
-    取「不需要」。显式传入 failed 时仍按 IoU ≥ PRE_POSE_FAIL_IOU 且尺寸相近吸收完全重合框，且**不得**用
-    htt_conflict（含包含度 0.80）判同手：低照度伪大框包含真手、自己又过不了闸门，按包含度抑制就会把真手
-    小框在送 pose 前丢掉（该分支仅供 py/smoke_fixes.py 的 d1_t1_prepose 冻结契约使用）。
+    gated = 本帧**已过闸门**的候选：与它同手就是同一只手的重复框，省掉一次前向是安全的（tracker 只走这条）。
+    failed = 任务书规则 2（可选）的「跑过 pose 但被闸门拒绝」候选，frame() 不传 → 恒为空；显式传入时按
+    IoU ≥ PRE_POSE_FAIL_IOU 且尺寸相近吸收完全重合框，且**不得**用 htt_conflict（含包含度 0.80）判同手：
+    低照度伪大框包含真手、自己又过不了闸门，按包含度抑制就会把真手小框在送 pose 前丢掉
+    （该分支仅供 py/smoke_fixes.py 的 d1_t1_prepose 冻结契约使用）。
     """
     for h in gated:
         why = htt_conflict(cand[key], h[key])
@@ -1678,9 +1676,9 @@ class HttTracker:
     def _dedupe_tracks(self, track_diag):
         """track 级同手去重：本帧 misses==0 的 track 两两判同手，按可信度留一个、另一个立即摘除。
 
-        返回 [{"id", "why", "bbox"}]。frame() 在两处调用：track pose 之后（历史遗留的重复 track）与
-        `_detect_acquire` 之后（T2：跨手救援/全帧补手可能让某只 track 当帧重新拿到 misses==0，旧版要等下一
-        帧的去重才摘除 → 跨手救援成功的当帧会输出两只重合手）。
+        返回 [{"id", "why", "bbox"}]。frame() 在 track pose 之后调用它摘除历史遗留的重复 track；
+        `_detect_acquire` 之后的同帧裁决走 `_dedupe_tracks_post_acquire`（后者把本帧新 spawn 的 track
+        与 21 点包围盒一起纳入判据，T2.3）。
         """
         dup = []
         claims = [{"bbox": t["bbox"], "track": t, "_cred": htt_track_cred(t)}
@@ -1707,6 +1705,38 @@ class HttTracker:
                                "keptTrackId": win["track"]["id"],
                                "dropReason": t["dropReason"]})
             # 被摘掉的那只本帧是**过了闸门**的（misses==0）→ 记进「丢掉过闸门候选」的风险计数
+            self._keep_reason(reason)
+            self.counters["dedupeLostHandRisk"] += 1
+        self.counters["dedupeTracks"] += len(dup)
+        return dup
+
+    def _dedupe_tracks_post_acquire(self, track_diag):
+        """同帧后置去重（T2.3）：`_detect_acquire` 之后对「本帧新增 + 既有且 misses==0」的 track 统一裁决。
+
+        为什么需要独立一步：`_dedupe_tracks` 只比 bbox，且 track pose 之后那一次跑在检测之前——本帧新
+        spawn 的 track 与既有健康 track 可能指向同一只手（全帧补手/跨手救援抢到同一块图像），bbox 判据
+        挡不住（新 track 的 bbox 是检测框，既有 track 的 bbox 是 21 点框经平滑/外推后的值，同一只手也可能
+        IoU 只有 0.2~0.3）。这里按 htt_dedupe_claims 的三向判据（bbox、21 点包围盒互为包含）判同手，冲突时
+        按可信度裁一次（gate > kps > det > area）。被去掉的那只本帧不进入输出（misses 打满、prune 在本段
+        之后）、不进入手性票窗（票窗随 track 一起摘除），诊断记 stage=post_acquire_dedupe。
+        """
+        dup = []
+        claims = [{"bbox": t["bbox"], "kpsBox": htt_kps_bbox(t["kps21"], self._w, self._h),
+                   "kind": "track", "_cred": htt_track_cred(t), "trackId": t["id"], "track": t}
+                  for t in self.tracks if t["misses"] == 0]
+        _kept, dropped = htt_dedupe_claims(claims)
+        for lose, win, why, reason in dropped:
+            t = lose["track"]
+            t["misses"] = MISS_KILL
+            t["dedupe_keep_reason"] = reason
+            t["dropReason"] = ("同帧后置去重：与 track#%s 判为同一只手（%s；裁决依据 %s：先比闸门档、"
+                               "再比 kpsScoreMean、det 分、面积），本帧不进输出、不进手性票窗"
+                               % (win["trackId"], why, reason))
+            dup.append({"id": t["id"], "why": t["dropReason"], "bbox": t["bbox"]})
+            track_diag.append({"id": t["id"], "stage": "post_acquire_dedupe", "bbox": t["bbox"],
+                               "accepted": False, "misses": t["misses"],
+                               "keptTrackId": win["trackId"], "dedupe_keep_reason": reason,
+                               "dropReason": t["dropReason"]})
             self._keep_reason(reason)
             self.counters["dedupeLostHandRisk"] += 1
         self.counters["dedupeTracks"] += len(dup)
@@ -1883,10 +1913,12 @@ class HttTracker:
             if dstats["capDropped"]:
                 self.counters["capHitFrames"] += 1
                 self.counters["capDroppedScores"].extend(dstats["capDropped"])
-            # 检测/救援之后再补一次 track 级去重（T2）：局部救援或全帧补手可能让某只 track 当帧重新拿到
-            # misses==0，跨手救援成功的当帧就会输出两只重合手（旧版要等下一帧才摘除）。prune 在本段之后，
-            # 这里打满 misses 的那只同帧就被摘除，单帧输出绝不出现两只重合手。
-            dup += self._dedupe_tracks(track_diag)
+        # 检测/救援之后跑一次同帧后置去重（T2.3），**不受 detect_ran 限制**：局部救援或全帧补手可能让某只
+        # track 当帧重新拿到 misses==0，本帧也可能新 spawn 一只与既有手重合的 track——跨手救援/spawn 成功的
+        # 当帧就会输出两只重合手（旧版要等下一帧才摘除）。没跑检测的帧同样要过一遍：两只 misses==0 的 track
+        # 只有 bbox 去重时，同一只手「紧手框 + 手+手臂大框」的 bbox IoU 只有 0.2~0.3、包含度 0.5~0.6，挡不住。
+        # prune 在本段之后，这里打满 misses 的那只同帧就被摘除，单帧输出绝不出现两只重合手。
+        dup += self._dedupe_tracks_post_acquire(track_diag)
         pruned = [t for t in self.tracks if t["misses"] >= MISS_KILL]
         self.tracks = [t for t in self.tracks if t["misses"] < MISS_KILL]
         fresh = [t for t in self.tracks if t["hits"] > 0 and t["misses"] == 0]
