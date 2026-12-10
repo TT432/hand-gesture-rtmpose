@@ -7,8 +7,9 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
 ① 主路径 Track-by-Pose：最多 2 个 track（bbox / hits 连续命中 / misses 连续丢失）。每帧对每个 track 用
    **KF 先验框**（见 ⑧）× TRACK_PAD(1.25，= mmpose 官方 padding，正常帧严格 1.25，丢失期按
    min(1.25+0.15*misses, 2.5) 单调放大) 裁剪 → 现有 RTMPose fp16 引擎 → 21 点闸门（口径与
-   hand_detect_two 完全一致：detect_image.gate_metrics/gate_verdict 的**单一硬地板**
-   kpsScoreMean ≥ config.weak_min_score）→
+   hand_detect_two 完全一致：detect_image.gate_metrics/gate_verdict 的**分档硬地板**——
+   source="track" 时 kpsScoreMean ≥ config.kps_mean_min_track(0.20)、source="spawn"（新候选）≥
+   config.kps_mean_min_spawn(0.30)）→
    过闸门就更新 track（kps + bbox = 21 点包围盒 + KF 观测更新），**不跑检测器**。
 ② Detect-on-Demand（多档 + 冷却）：(a) 一个 track 都没有 → **每帧都跑**（不受冷却与定期限制），直到
    产出第一个 track（真机复跑 frames_track_count={0:5}，启动期 5 帧空窗就是这条缺的）；(b) 有效 track
@@ -131,6 +132,7 @@ KF_AREA_STD_VELOCITY = 1e-5            # 面积速度项（ByteTrack 的 a 速�
 # 掉手的一个原因）。
 TRACK_PAD = 1.25
 LOST_PAD_MAX = 2.5              # 丢失期间 crop 外扩上限（对齐 mmpose 官方 1.25 的 2 倍档）
+DEGRADED_PAD = 1.6              # 退化但未丢（只有 track 档地板放行）时的 crop 外扩地板（见 htt_track_pad）
 LOST_PAD_SLOPE = 0.15           # 丢失期每帧放大 0.15：pad = min(1.25 + 0.15*lost_frames, 2.5)
 LOST_PAD_GROW_FRAMES = int(math.ceil((LOST_PAD_MAX - TRACK_PAD) / LOST_PAD_SLOPE))   # 触顶所需丢失帧数（9）
 # 检测器**新候选**验证时的裁剪外扩：比跟踪用的 1.25 松一档。真机 detected_but_pose_gate 的候选多是
@@ -155,6 +157,11 @@ BBOX_GROW = 1.0
 # 每帧 track bbox 只向 21 点包围盒靠 BBOX_SMOOTH（其余保留上一帧）：纯替换会让裁剪框跟着关键点抖动，
 # 实测单手 fixture 的 21 点强点数在 20/21 之间跳（某个指节点分数在 0.29~0.31 摆动）。
 BBOX_SMOOTH = 0.5
+# 低置信更新（kpsScoreMean < spawn 档地板，只有 track 档地板把它放行）的几何策略：
+# True = 保活不喂几何（21 点照出、misses 清零，但不许它移动 ROI/KF）。实测握拳三档：这类 pose 的 21 点在
+# 几何上系统性歪（207x523 的竖手框被推成 348x465 的横框），喂进去会让下一帧 crop 跟着歪、分数从 0.2322
+# 掉到 0.1433 并逐帧恶化；冻结后 ROI 停在最后一次高置信观测上，手不再丢。False 只用于 A/B 对照。
+KEEP_PRIOR_ON_LOW_CONF = True
 MAX_TRACKS = 2
 # 全帧 pose 总次数上限（含跟踪用掉的）：4 = 2 个 track + 2 个救援/新候选。旧值 8 在真机 51 帧里触顶
 # 23 次（pose_ms 15.5、total 26.6ms），预算吃掉真手的验证机会；超出的候选只记录不验证。
@@ -262,10 +269,16 @@ def htt_iou(a, b):
 def htt_pregate_metrics(bbox, img_w, img_h, geom):
     """廉价几何预筛的逐条判据（只报事实，不决定去留）。
 
-    三条判据：宽高比 ASPECT_RANGE 单独越界即拒（口径没变）；面积占比与最长边**同时越界才拒**。
-    为什么不是单条即拒：真机复跑的现实手框 maxSide 35~52px（画面短边 720 的 4.9%~7.2%），旧口径
-    「最长边 ≥ 短边 8%」单条就把真手拒了 60+ 次；而它们面积占比 0.0010~0.0030 是正常量级。单条越界
-    一律放行，交给 21 点闸门（kpsScoreMean ≥ 0.30 等硬条件不变）把关。
+    三条判据：宽高比 ASPECT_RANGE 单独越界即拒（口径没变）；面积占比**超过 max_area_ratio** 单独即拒
+    （闸门的面积硬条件本来就会拒，提前拒只省一次前向，见下）；面积**下限**与最长边**同时**越界才拒。
+    为什么下限不是单条即拒：真机复跑的现实手框 maxSide 35~52px（画面短边 720 的 4.9%~7.2%），旧口径
+    「最长边 ≥ 短边 8%」单条就把真手拒了 60+ 次；而它们面积占比 0.0010~0.0030 是正常量级。单条下限越界
+    一律放行，交给 21 点闸门（kpsScoreMean ≥ 分档硬地板等硬条件不变）把关。
+    为什么上限改成单条即拒（面积越界 = 硬条件必拒，见 areaOverMax）：偏暗双手档实测检测器会在低照度吐
+    「全帧级」伪框（static2_30 dark：detScore 0.1353、areaOverFrame 0.80），它自己在闸门必被面积条件拒掉，
+    但**接受前的同手去重**按「小框被大框包含 ≥ 0.80」把它当真手的大框，吃掉真左手候选（containment 0.988）
+    ——那只手于是永远没有机会进 pose（实测它的 kpsScoreMean 本来有 0.5047）。这条不在预筛里提前拒，就会
+    在去重环节变成误杀；提前拒不放宽也不新增任何阈值。
     """
     bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
     need = min(img_w, img_h) * MIN_SIDE_FRAC
@@ -278,13 +291,18 @@ def htt_pregate_metrics(bbox, img_w, img_h, geom):
          "degenerate": bool(bw <= 1 or bh <= 1),
          "sideBad": bool(bw > 1 and bh > 1 and max(bw, bh) < need),
          "areaBad": bool(not lo <= area_ratio <= hi),
+         "areaOverMax": bool(area_ratio > hi),
          "aspectBad": bool(aspect is None or not ASPECT_RANGE[0] <= aspect <= ASPECT_RANGE[1])}
-    m["pass"] = not (m["degenerate"] or m["aspectBad"] or (m["sideBad"] and m["areaBad"]))
+    m["pass"] = not (m["degenerate"] or m["aspectBad"] or m["areaOverMax"]
+                     or (m["sideBad"] and m["areaBad"]))
     if m["degenerate"]:
         m["reason"] = "degenerate: 空框"
     elif m["aspectBad"]:
         m["reason"] = ("aspect %.2f not in [%.1f,%.1f]"
                        % (aspect or 0.0, ASPECT_RANGE[0], ASPECT_RANGE[1]))
+    elif m["areaOverMax"]:
+        m["reason"] = ("areaOverFrame %.4f > max_area_ratio %.2f（闸门面积硬条件必拒，提前拒以免在"
+                       "同手去重里吃掉真候选）" % (area_ratio, hi))
     elif not m["pass"]:
         m["reason"] = ("areaOverFrame %.4f not in [%.4f,%.2f] 且 maxSide %.1f < 画面短边*%.2f (%.1f)"
                        % (area_ratio, lo, hi, max(bw, bh), MIN_SIDE_FRAC, need))
@@ -396,16 +414,45 @@ def htt_kf_update(mean, cov, measure):
     return mean, cov
 
 
-def htt_track_pad(misses):
+def htt_track_pad(misses, degraded=False):
     """track crop 外扩：misses=0 → 严格 TRACK_PAD(1.25)；丢失期单调放大 min(1.25+0.15*misses, 2.5)。
 
     旧版 misses 1→10 帧线性涨到 2.5，但斜率 0.139/帧且只在「已经丢了」之后才动；改成 0.15/帧后
     第 1 帧就比 1.25 松，且单调（快速移动时 ROI 只会越来越大，不会因为折返收回来）。
+    degraded=True（最近一次**已被接受**的更新分数低于 spawn 档地板，即只有 track 档地板放行的退化手，
+    例如握拳/模糊）时地板抬到 DEGRADED_PAD(1.6，与 CAND_PAD 同档)：这类手的 21 点包围盒本身就偏紧/偏歪，
+    1.25 倍裁出来手只占一小块，pose 分数进一步掉（实测握拳 clean：1.25 倍 0.1671 / 1.4 倍 0.2322 /
+    1.55 倍 0.2702 / 1.6 倍 0.319），ROI 一收窄就掉进「低分→更窄→更低分」的坑。退化状态由 track 自己
+    记住（kpsScoreMean < spawn 档地板），misses 清零也不立刻收回 pad。
     """
     miss = int(misses)
-    if miss <= 0:
-        return TRACK_PAD
-    return round(min(TRACK_PAD + LOST_PAD_SLOPE * miss, LOST_PAD_MAX), 4)
+    pad = TRACK_PAD if miss <= 0 else round(min(TRACK_PAD + LOST_PAD_SLOPE * miss, LOST_PAD_MAX), 4)
+    if degraded:
+        pad = round(max(pad, DEGRADED_PAD), 4)
+    return pad
+
+
+def htt_track_degraded(tr, geom=None):
+    """track 是否处于「退化但还活着」状态：最近一次被接受的更新分数低于 spawn 档地板。
+
+    新 spawn 的 track 用 spawn 口径的分数初始化（≥0.30 才能 spawn），所以它一开始不是退化态；一旦只有
+    track 档地板（0.20）把它放行，就让 ROI 保持在 DEGRADED_PAD 上，避免收窄后越裁越差。
+    """
+    g = geom if geom is not None else gate_config_safe()
+    try:
+        spawn_floor = float(g["kps_mean_min_spawn"])
+    except (KeyError, TypeError, ValueError):
+        spawn_floor = float(di.GATE_KPS_MEAN_MIN)
+    score = tr.get("kpsScoreMean")
+    return bool(score is not None and float(score) < spawn_floor)
+
+
+def gate_config_safe():
+    """gate_config 的容错包装（进程级覆盖/文件缺失都不该让跟踪主路径抛异常）。"""
+    try:
+        return di.gate_config()
+    except Exception:                                   # noqa: BLE001 - 退回缺省口径
+        return dict(di.GATE_GEOM_DEFAULT)
 
 
 def htt_kf_ensure(tr):
@@ -696,31 +743,35 @@ def htt_stub_det(boxes, scores):
     return _Stub()
 
 
-def htt_pose_record(pose, img, bbox, thr, geom, track_id=None, pad=TRACK_PAD):
+def htt_pose_record(pose, img, bbox, thr, geom, track_id=None, pad=TRACK_PAD, source="spawn"):
     """bbox 外扩 pad 裁剪 → pose → 21 点 → 闸门 + 手性（口径同 hand_detect_two.hand_record）。
 
     pad 缺省是跟踪口径 TRACK_PAD(1.25)；检测器新候选验证传 CAND_PAD(1.6)。
+    source 决定闸门的 kpsScoreMean 硬地板（detect_image.gate_floor）：缺省 "spawn"（新候选/新 track）0.30；
+    已有 track 的逐帧更新传 "track"，用 0.20——track 更新自带时序先验，低分是握拳/模糊造成的局部退化。
     """
     t0 = time.perf_counter()
     crop, rect = hd2.crop_square(img, bbox, pad)
     kps = pose.infer(crop)
     pose_ms = (time.perf_counter() - t0) * 1000.0
-    return htt_pose_record_kps(img, np.asarray(kps), bbox, rect, thr, geom, track_id, pose_ms)
+    return htt_pose_record_kps(img, np.asarray(kps), bbox, rect, thr, geom, track_id, pose_ms,
+                               source=source)
 
 
-def htt_pose_record_kps(img, kps, bbox, rect, thr, geom, track_id=None, pose_ms=0.0):
+def htt_pose_record_kps(img, kps, bbox, rect, thr, geom, track_id=None, pose_ms=0.0, source="spawn"):
     """已算好的 crop 坐标关键点 → 原图坐标 + 闸门 + 手性，返回与 htt_pose_record 同形的 rec。
 
     与 htt_pose_record 的唯一区别是 crop/infer 由调用方完成（批量前向路径共用同一套闸门与字段），
     闸门口径、字段名、kps 四舍五入口径完全一致，两条路径的 rec 可以直接逐字段比对。
+    source 透传给 detect_image.gate_verdict，生效来源与地板（gateSource / kpsMeanMin）落在 rec 上。
     """
     kps = np.array(kps, dtype=np.float32, copy=True)
     kps[:, 0] += rect[0]
     kps[:, 1] += rect[1]
     pts = [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 4)] for p in kps]
     gm = di.gate_metrics(pts, img.shape[1], img.shape[0])
-    verdict = di.gate_verdict(gm, thr[0], thr[1], geom)
-    # 去留只看闸门：硬地板（kpsScoreMean ≥ config.weak_min_score）+ 21 点在画内 + 面积区间，
+    verdict = di.gate_verdict(gm, thr[0], thr[1], geom, source=source)
+    # 去留只看闸门：分档硬地板（track 0.20 / spawn 0.30）+ 21 点在画内 + 面积区间，
     # 低置信时再叠加弱证据。这里不再另设一份 kpsScoreMean 常数——口径只有 detect_image.gate_verdict。
     reason = None if not verdict["drop"] else ("; ".join(verdict["bad"] or []) or "dropped")
     hd = hn.hn_compute_handedness(pts)
@@ -732,6 +783,7 @@ def htt_pose_record_kps(img, kps, bbox, rect, thr, geom, track_id=None, pose_ms=
             "hard": verdict["hard"], "soft": verdict["soft"],
             "gateRules": verdict["rules"], "hardRules": verdict["hardRules"],
             "weakRules": verdict["weakRules"],
+            "gateSource": verdict["source"], "kpsMeanMin": verdict["kpsMeanMin"],
             "accepted": not verdict["drop"], "dropReason": reason,
             "handedness": {k: hd.get(k) for k in ("label", "confidence", "cross", "sinTheta", "reason")},
             "pose_ms": round(pose_ms, 3)}
@@ -833,6 +885,9 @@ class HttTracker:
         self.cand_geom = dict(geom, min_area_ratio=PREGATE_MIN_AREA) if geom is not None else None
         self.track_geom = (dict(geom, min_area_ratio=0.0, max_area_ratio=1.0)
                            if geom is not None else None)
+        # spawn 档地板：低置信更新判据（score < spawn 档 = 只有 track 档把它放行）用
+        self.spawn_floor = (float(geom.get("kps_mean_min_spawn", di.GATE_KPS_MEAN_MIN))
+                            if geom is not None else float(di.GATE_KPS_MEAN_MIN))
         self.tracks, self.next_id, self.frame_idx = [], 1, 0
         self.last_detect = -(10 ** 6)
         self.last_lost_full = -(10 ** 6)      # 上次「丢失兜底全帧检测」的帧号（每 LOST_FULL_DETECT_EVERY 帧一次）
@@ -846,6 +901,7 @@ class HttTracker:
                          "trackCount": {}, "secondMissReasons": {},
                          # —— KF 诊断（方案 A 第 5 条）：先验/观测状态分布、丢失帧数分布、pred 误差、救援 ——
                          "kfStates": {}, "lostFrames": {}, "predErrPx": [], "reactivate": 0,
+                         "geomFrozenFrames": 0,
                          "rescueAttempts": 0, "rescueOk": 0, "lostFullDetectFrames": 0}
 
     def _reject(self, why, bucket):
@@ -1075,7 +1131,9 @@ class HttTracker:
                      "cropOverCand": round((rec["cropRect"][2] - rec["cropRect"][0]) ** 2
                                            / max(1e-9, hd2.box_area(c["bbox"])), 3),
                      "kpsScoreMean": rec["kpsScoreMean"], "kpsMin": rec["kpsMin"],
-                     "kpsStrong": rec["kpsStrong"], "dropReason": (rec["dropReason"] or "")[:140]})
+                     "kpsStrong": rec["kpsStrong"], "gateSource": rec.get("gateSource"),
+                     "kpsMeanMin": rec.get("kpsMeanMin"),
+                     "dropReason": (rec["dropReason"] or "")[:140]})
                 self.counters["poseGateCands"] += 1
         # 接受后再去重一次：两次验证各自通过的两只「同一只手」只留面积大的那只。
         # 判据要连 21 点包围盒一起看：同一只手会同时出「紧手框」和「手+手臂的大框」，两者 bbox IoU 只有
@@ -1181,6 +1239,8 @@ class HttTracker:
                     cand["stage"], cand["dropReason"] = "rescue_cap", "救援 pose 配额 %d 次/帧触顶" % \
                         RESCUE_POSE_RESERVE
                     continue
+                # 救援候选走**新候选口径** source="spawn"（硬地板 0.30）：它的框来自检测器、且该 track
+                # 当下 misses≥1（没有「当帧连续命中」这条时序先验），低分与幻觉手在这里不可区分。
                 rec = htt_pose_record(self.pose, img, cand["bbox"], self.thr,
                                       self.track_geom, tr["id"])
                 st["poses"] += 1
@@ -1248,7 +1308,9 @@ class HttTracker:
         """
         crops, rects = [], []
         for tr in trs:
-            crop, rect = hd2.crop_square(img, htt_track_prior(tr), htt_track_pad(tr["misses"]))
+            crop, rect = hd2.crop_square(img, htt_track_prior(tr),
+                                         htt_track_pad(tr["misses"],
+                                                       htt_track_degraded(tr, self.geom)))
             crops.append(crop)
             rects.append(rect)
         t0 = time.perf_counter()
@@ -1290,31 +1352,46 @@ class HttTracker:
                                    "kfState": "prior", "kfPrior": prior, "predErrPx": None,
                                    "dropReason": "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME})
                 continue
-            pad = htt_track_pad(tr["misses"])
+            pad = htt_track_pad(tr["misses"], htt_track_degraded(tr, self.geom))
+            # track 更新走 source="track"（分档硬地板 0.20）：这条路径的每一个 crop 都来自**已经过闸门的
+            # track**（KF 观测连续），低分只可能是握拳/模糊造成的局部退化，不是幻觉手。
             if tr["id"] in batched:
                 kps, rect, share = batched[tr["id"]]
                 rec = htt_pose_record_kps(img, kps, prior, rect, self.thr,
-                                          self.track_geom, tr["id"], share)
+                                          self.track_geom, tr["id"], share, source="track")
             else:
                 rec = htt_pose_record(self.pose, img, prior, self.thr, self.track_geom,
-                                      tr["id"], pad=pad)
+                                      tr["id"], pad=pad, source="track")
             poses += 1
             poses_track += 1
             pose_ms += rec["pose_ms"]
             was_lost = tr["misses"] >= 1
             pred_err = None
+            # 低置信更新「保活不喂几何」：分数低到只有 track 档地板（0.20）才放行的更新，21 点仍然对外
+            # 输出、misses 照样清零，但**不许用它移动 ROI / 喂 KF**。实测（握拳三档）：这种 pose 的 21 点
+            # 在几何上是系统性歪的（clean 档 0.2322 那次把 207x523 的竖手框推成 348x465 的横框），一旦让它
+            # 更新 bbox，下一帧的 crop 就跟着歪，分数从 0.2322 掉到 0.1433 并逐帧恶化——分档地板反而把
+            # 「保活」做成了「抖动」。冻结几何后 ROI 保持在最后一次高置信观测（pad 按退化态抬到 1.4），
+            # 分数稳定在 0.20~0.24，手不再丢；等高置信恢复（手张开）时几何自动重新收敛。
+            low_conf_geom = float(rec["kpsScoreMean"]) < self.spawn_floor
             if rec["accepted"]:
                 nxt = htt_kps_bbox(rec["kps21"], self._w, self._h)
-                pred_err = htt_center_err(prior, nxt)    # 同帧既有先验又有观测 → pred_err_px
-                self.counters["predErrPx"].append(pred_err)
                 tr.update({"hits": tr["hits"] + 1, "misses": 0, "kps21": rec["kps21"],
                            "kpsStrong": rec["kpsStrong"], "kpsScoreMean": rec["kpsScoreMean"],
                            "kpsMin": rec["kpsMin"], "handedness": rec["handedness"],
                            "pose_ms": rec["pose_ms"], "dropReason": None,
-                           "bbox": [round((1.0 - BBOX_SMOOTH) * o + BBOX_SMOOTH * n, 2)
-                                    for o, n in zip(tr["bbox"], nxt)]})
-                # 观测更新：正常帧用 update，重捕获帧按 re_activate 重置协方差（速度保留）
-                htt_kf_observe(tr, nxt, reactivate=was_lost)
+                           "gateSource": rec.get("gateSource"),
+                           "geomFrozen": bool(low_conf_geom and KEEP_PRIOR_ON_LOW_CONF)})
+                if low_conf_geom and KEEP_PRIOR_ON_LOW_CONF:
+                    self.counters["geomFrozenFrames"] += 1
+                    tr["geomFrozenFrames"] = int(tr.get("geomFrozenFrames") or 0) + 1
+                else:
+                    pred_err = htt_center_err(prior, nxt)    # 同帧既有先验又有观测 → pred_err_px
+                    self.counters["predErrPx"].append(pred_err)
+                    tr["bbox"] = [round((1.0 - BBOX_SMOOTH) * o + BBOX_SMOOTH * n, 2)
+                                  for o, n in zip(tr["bbox"], nxt)]
+                    # 观测更新：正常帧用 update，重捕获帧按 re_activate 重置协方差（速度保留）
+                    htt_kf_observe(tr, nxt, reactivate=was_lost)
                 htt_vote_push(tr, (rec["handedness"] or {}).get("label"))
             else:
                 tr["misses"] += 1
@@ -1325,8 +1402,14 @@ class HttTracker:
             track_diag.append({"id": tr["id"], "stage": "track_pose", "bbox": tr["bbox"],
                                "accepted": rec["accepted"], "misses": tr["misses"],
                                "kfState": kf_state, "kfPrior": prior, "pad": pad,
+                               "degraded": htt_track_degraded(tr, self.geom),
+                               "geomFrozen": bool(rec["accepted"] and low_conf_geom
+                                                  and KEEP_PRIOR_ON_LOW_CONF),
                                "predErrPx": pred_err,
                                "kpsStrong": rec["kpsStrong"], "kpsScoreMean": rec["kpsScoreMean"],
+                               "gateSource": rec.get("gateSource"), "kpsMeanMin": rec.get("kpsMeanMin"),
+                               "gate": rec["gate"], "hardRules": rec.get("hardRules"),
+                               "weakRules": rec.get("weakRules"),
                                "kpsBbox": htt_kps_bbox(rec["kps21"], self._w, self._h),
                                "cropRect": rec["cropRect"],
                                "hn": tr.get("handednessLabel"), "hnRaw": tr.get("handednessRawLabel"),
@@ -1461,7 +1544,8 @@ class HttTracker:
                 "handCount": len(hands_full), "handsFull": hands_full,
                 "hands": [{k: h[k] for k in ("bbox", "det_score", "kpsStrong", "kpsScoreMean",
                                              "kpsMin", "pose_ms", "handedness", "gate", "weak",
-                                             "window", "clipped", "trackId", "misses")}
+                                             "window", "clipped", "trackId", "misses",
+                                             "gateSource")}
                           for h in hands_full],
                 "windowsPasses": [w["window"] for w in windows], "windows_used": used,
                 "relocalize_attempt": int(reloc.get("attempt") or 0),
@@ -1514,6 +1598,7 @@ class HttTracker:
                 "kpsScoreMean": tr["kpsScoreMean"], "kpsMin": tr.get("kpsMin"),
                 "accepted": True, "window": tr["source"], "clipped": [], "gate": [], "weak": False,
                 "hard": [], "soft": [], "trackId": tr["id"], "misses": tr["misses"],
+                "gateSource": tr.get("gateSource"),
                 "pose_ms": tr.get("pose_ms", 0.0), "handedness": hd}
 
 

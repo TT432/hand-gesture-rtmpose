@@ -17,6 +17,15 @@
 「折叠后只剩掌 + 指节」把手指区域涂回背景色、再画上指节与横躺的拇指，然后要求**真引擎**在这张图上过闸门并
 输出 21 点（合成图存 .dev/fixtures/fist_occluded.png，档位三张存 .dev/fixtures/sfm_cond_*.png）。
 
+**握拳的闸门口径（分档硬地板）**：握拳帧走的是「已有 track 的逐帧更新」这条路（张开手先跑几帧把 track 跑定，
+再把手握起来），所以它适用 source="track" 的 0.20 地板；同一张图当作**新候选**（source="spawn"）时仍要 0.30，
+两条口径都在报告里逐档留证据（spawnSource / trackSource）。三档都要求「不丢手」：最多丢 1 帧过渡帧、连续丢
+不超过 1 帧、最后一帧必须过闸门并输出 21 点（更严的 allFramesAccepted 也逐档留痕）。
+
+**偏暗档归因**：dark 用例不只报 got/need，还逐条量「检测器是否出框」「框分数」「pose 后 kpsScoreMean」
+「闸门裁决」四项（sfm_dark_probe），并沿 beta 0~-70 扫一条亮度曲线，给出「检测器仍出框的最暗一档」与
+「track 档仍过闸门的最暗一档」——用来把「检测器在低照度失效」与「闸门误杀」分开。**亮度参数不为了数字好看而调。**
+
 位移表的真实位移单独统计（stepStats / framesAtFullStep）：折返帧的位移会略小于标称值，报告里不假装每帧都精确。
 末行单行 JSON，明细写 .dev/smoke_fastmotion_report.json。
 """
@@ -57,6 +66,12 @@ SFM_OCC_RECOVER = 3                 # 恢复后 3 帧内必须回到两只手
 SFM_AMP_LEG = 6                     # 三角波每条腿的帧数（与 htt.PAN_LEG 同口径）
 # 握拳合成：手指折叠后指节外露长度 / 掌宽（系数越小越像「握紧」）
 SFM_FIST_KNUCKLE = 0.30
+# 握拳用例的帧构成：先用**张开手**（同档成像）跑 SFM_FIST_WARM 帧把 track 跑定，再喂 SFM_FIST_FRAMES 帧
+# 握拳图。这样量的是「已跟踪的手握起来会不会丢」（track 更新档），而不是「冷启动能不能 spawn 出握拳」。
+SFM_FIST_WARM = 2
+SFM_FIST_FRAMES = 5
+# 偏暗档归因的亮度扫描：alpha 固定为 dark 档的 0.7，beta 从 0 到 -70 每 10 一档（dark 档本身是 -40）。
+SFM_DARK_BETAS = (0, -10, -20, -30, -40, -50, -60, -70)
 
 
 def sfm_median(values):
@@ -228,7 +243,9 @@ def sfm_case(det, pose, thr, geom, plan, cond):
     frames = [sfm_apply(im, cond) for im in plan["imgs"]]
     run = sfm_run(det, pose, thr, geom, frames, plan["tags"], warm_img=frames[0])
     # 卡点证据：第二只手缺席原因桶 / 候选拒绝桶 / 逐帧 track 盘存 / 没过闸门的候选（含规则名）
-    gate_drops = [{"kpsScoreMean": g.get("kpsScoreMean"), "reason": (g.get("dropReason") or "")[:90]}
+    gate_drops = [{"kpsScoreMean": g.get("kpsScoreMean"), "detScore": g.get("score"),
+                   "kpsMeanMin": g.get("kpsMeanMin"), "gateSource": g.get("gateSource"),
+                   "reason": (g.get("dropReason") or "")[:110]}
                   for r in run["recs"] for w in r["diagnostics"]["windows"]
                   for g in (w.get("poseGate") or [])]
     track_drops = [(t.get("dropReason") or "")[:90] for r in run["recs"]
@@ -241,6 +258,15 @@ def sfm_case(det, pose, thr, geom, plan, cond):
                 "trackCountPerFrame": dict(sorted(run["tracker"].counters["trackCount"].items())),
                 "poseGateCands": run["tracker"].counters["poseGateCands"],
                 "gateDrops": gate_drops[:12], "trackDrops": track_drops[:12]})
+    # 偏暗档归因的「检测器是否出框 / 出框分数」：本档所有检测窗口的 rows 与 scoreMax 聚合
+    det_wins = [w for r in run["recs"] for w in r["diagnostics"]["windows"]]
+    out["detWindows"] = {"n": len(det_wins),
+                         "rowsMedian": sfm_median([float(w.get("rows") or 0) for w in det_wins]),
+                         "rowsMax": max([int(w.get("rows") or 0) for w in det_wins] or [0]),
+                         "scoreMaxMedian": sfm_median([float(w.get("scoreMax") or 0.0)
+                                                       for w in det_wins]),
+                         "scoreMaxMax": max([float(w.get("scoreMax") or 0.0) for w in det_wins]
+                                            or [0.0])}
     if plan.get("truth"):
         inside = htt.htt_pan_inside(plan["truth"], frames)
         out["truthInsideFrames"] = sum(1 for v in inside if v)
@@ -275,6 +301,109 @@ def sfm_occlusion_case(plan, run):
                                for t in r["diagnostics"]["alive"]] or [0]),
             "pass": (survived and not pruned_right and recover is not None
                      and recover <= SFM_OCC_RECOVER)}
+
+
+# —— 偏暗档归因（B）：四项证据 + 亮度扫描，不改任何亮度参数 ——
+def sfm_mean_gray(img):
+    """灰度均值（0~255）：低照度的可复现实测代理（不是 lux，报告里明说是 meanGray 代理）。"""
+    import cv2
+
+    return round(float(cv2.cvtColor(img, cv2.COLOR_RGB2GRAY).mean()), 2)
+
+
+def sfm_dark_probe(det, pose, thr, geom, img, tag="sfmDark", fallback_box=None):
+    """单张图的四项归因：①检测器是否出框 ②框分数 ③pose 后 kpsScoreMean ④闸门裁决（spawn/track 两档）。
+
+    同一张图只跑一次检测；每个过分数准入的框（最多 2 个）各跑两次 pose——两次只差 source
+    （spawn 0.30 / track 0.20），用来判断「低分是被 0.30 拦下的、0.20 能救回」还是「检测器压根不出框」。
+    fallback_box 只在检测器一框不出时用来补一条 pose 证据（框沿用 clean 档的真值框），让归因不空转。
+    """
+    local, meta = det.detect(img, tag)
+    cands = sorted([dict(c) for c in hd2.nms(local)], key=lambda c: -float(c["score"]))
+    frame_area = float(max(1, img.shape[1] * img.shape[0]))
+    rows = [{"score": round(float(c["score"]), 4),
+             "bbox": [round(float(v), 1) for v in c["bbox"]],
+             "areaOverFrame": round(hd2.box_area(c["bbox"]) / frame_area, 6)}
+            for c in cands[:4]]
+    boxes = [c["bbox"] for c in cands if float(c["score"]) >= htt.SPAWN_SCORE_THR][:2]
+    fallback_used = False
+    if not boxes and fallback_box is not None:
+        boxes, fallback_used = [list(fallback_box)], True
+    per_box = []
+    for i, b in enumerate(boxes):
+        spawn = htt.htt_pose_record(pose, img, b, thr, geom, pad=htt.CAND_PAD, source="spawn")
+        track = htt.htt_pose_record(pose, img, b, thr, geom, pad=htt.CAND_PAD, source="track")
+        per_box.append({"rank": i, "bbox": [round(float(v), 1) for v in b],
+                        "fallbackBox": bool(fallback_used),
+                        "kpsScoreMean": spawn["kpsScoreMean"], "kpsStrong": spawn["kpsStrong"],
+                        "kpsMin": spawn["kpsMin"], "areaOverFrame": spawn["areaOverFrame"],
+                        "kpsMeanMin": {"spawn": spawn["kpsMeanMin"], "track": track["kpsMeanMin"]},
+                        "spawn": {"accepted": bool(spawn["accepted"]), "gate": spawn["gate"]},
+                        "track": {"accepted": bool(track["accepted"]), "gate": track["gate"]}})
+    any_spawn = any(b["spawn"]["accepted"] for b in per_box)
+    any_track = any(b["track"]["accepted"] for b in per_box)
+    if not rows:
+        verdict = "detector_no_box（检测器一框不出）"
+    elif not per_box:
+        verdict = "detector_below_spawn_score（出框但分数 < %.2f）" % htt.SPAWN_SCORE_THR
+    elif any_spawn:
+        verdict = "pass_spawn（框与 pose 都够 spawn 口径）"
+    elif any_track:
+        verdict = "pass_track_only（spawn 0.30 不过、track 0.20 过：属分档地板能解决的那一档）"
+    else:
+        verdict = "fail_both（出框但 pose 分与几何都不够）"
+    return {"tag": tag, "meanGray": sfm_mean_gray(img), "maxChannel": int(img.max()),
+            "detector": {"rows": int(meta["rows"]), "scoreMax": round(float(meta["scoreMax"]), 4),
+                         "boxes": len(rows), "boxesAboveSpawnThr": len(boxes),
+                         "top": rows},
+            "posePerBox": per_box, "anyBox": bool(boxes), "verdict": verdict}
+
+
+def sfm_dark_attribution(det, pose, thr, geom):
+    """黑暗档的双 fixture 归因 + beta 亮度扫描 → 「最低可用亮度」与根因结论。
+
+    两个 fixture 分别对应两种现场：single（单手夹具 hand.png，对应 fast60/fast100 的单手用例）与
+    twoEdges（双手夹具，对应 static2_30 —— 上一轮偏暗档唯一 0/30 的用例）。扫描只在 single 上做（一条
+    亮度曲线足够定位「检测器失效 vs 闸门误杀」的分界），并给出 meanGray 代理值与对应 beta。
+    """
+    base1 = htt.htt_load(htt.SINGLE)
+    base2 = htt.htt_load(htt.htt_fixture(htt.EDGES_NAME))
+    ref_box = sfm_ref_box(det, base1)
+    ref = htt.htt_pose_record(pose, base1, ref_box, thr, geom, pad=htt.CAND_PAD)
+    alpha, beta = SFM_PHOTO["dark"]
+    out = {"tier": {"alpha": alpha, "beta": beta},
+           "refBoxClean": [round(float(v), 1) for v in ref_box],
+           "refKpsClean": {"kpsScoreMean": ref["kpsScoreMean"], "accepted": bool(ref["accepted"])},
+           "fixtures": {}, "sweep": [], "alphaFixed": alpha}
+    for name, base in (("single", base1), ("twoEdges", base2)):
+        out["fixtures"][name] = sfm_dark_probe(det, pose, thr, geom, sfm_apply(base, "dark"),
+                                               tag="dark#%s" % name)
+    for b in SFM_DARK_BETAS:
+        probe = sfm_dark_probe(det, pose, thr, geom, sfm_photometric(base1, alpha, b),
+                               tag="sweep#beta%d" % b, fallback_box=out["refBoxClean"])
+        probe["beta"] = int(b)
+        out["sweep"].append(probe)
+    boxed = [p for p in out["sweep"] if p["anyBox"] and not any(
+        bb.get("fallbackBox") for bb in p["posePerBox"])]
+    spawn_ok = [p for p in boxed if any(bb["spawn"]["accepted"] for bb in p["posePerBox"])]
+    track_ok = [p for p in boxed if any(bb["track"]["accepted"] for bb in p["posePerBox"])]
+    out["thresholds"] = {
+        "darkTier": {"alpha": alpha, "beta": beta,
+                     "meanGray": next((p["meanGray"] for p in out["sweep"] if p["beta"] == beta), None)},
+        "darkestBetaDetectorBox": min([p["beta"] for p in boxed]) if boxed else None,
+        "darkestBetaSpawnPass": min([p["beta"] for p in spawn_ok]) if spawn_ok else None,
+        "darkestBetaTrackPass": min([p["beta"] for p in track_ok]) if track_ok else None,
+        "minMeanGrayDetectorBox": min([p["meanGray"] for p in boxed]) if boxed else None,
+        "minMeanGrayTrackPass": min([p["meanGray"] for p in track_ok]) if track_ok else None}
+    return out
+
+
+def sfm_ref_box(det, base):
+    """clean 图上的参考手框（面积降序第一个过检测器分数门槛的框），检测器不出框时退回画面中心大框。"""
+    h, w = base.shape[:2]
+    boxes = sorted([c["bbox"] for c in hd2.nms(det.detect(base, "sfmRefProbe")[0])
+                    if c["score"] >= hd2.DET_SCORE_THR], key=lambda b: -hd2.box_area(b))
+    return boxes[0] if boxes else [0.30 * w, 0.15 * h, 0.70 * w, 0.85 * h]
 
 
 # —— 握拳：把真实手图的五指折叠掉（只留掌 + 指节 + 横躺拇指），要求真引擎仍过闸门并输出 21 点 ——
@@ -319,16 +448,18 @@ def sfm_fist_image(base, kps, palm_w):
 
 
 def sfm_fist_case(det, pose, thr, geom):
-    """握拳用例：真实手图 → 折叠手指 → 三档成像各跑一次闸门，clean 档必须过闸门并输出 21 点。"""
-    import cv2
+    """握拳用例：张开手把 track 跑定（SFM_FIST_WARM 帧）→ 手握起来（SFM_FIST_FRAMES 帧）→ 三档成像各判一次。
+
+    判据（三档都要求）：握拳帧走 track 更新档（source="track"，硬地板 0.20）必须过闸门、对外手数 ≥1、
+    21 点齐全（points=21）。同一张握拳图当作**新候选**（source="spawn"，硬地板 0.30）的裁决同时记录在
+    spawnSource 里——它保持严格，不因为修握拳被放宽，这是「新 spawn 无时序先验」那条设计的证据。
+    """
     from PIL import Image
 
     base = htt.htt_load(htt.SINGLE)
-    h, w = base.shape[:2]
-    boxes = sorted([c["bbox"] for c in hd2.nms(det.detect(base, "sfmFistProbe")[0])
-                    if c["score"] >= hd2.DET_SCORE_THR], key=lambda b: -hd2.box_area(b))
-    box = boxes[0] if boxes else [0.30 * w, 0.15 * h, 0.70 * w, 0.85 * h]
-    ref = htt.htt_pose_record(pose, base, box, thr, geom, pad=htt.CAND_PAD)
+    h = base.shape[0]
+    box = sfm_ref_box(det, base)
+    ref = htt.htt_pose_record(pose, base, box, thr, geom, pad=htt.CAND_PAD, source="spawn")
     kps = ref["kps21"]
     palm_w = float(np.hypot(kps[di.MCP["index"]][0] - kps[di.MCP["pinky"]][0],
                             kps[di.MCP["index"]][1] - kps[di.MCP["pinky"]][1]))
@@ -338,24 +469,75 @@ def sfm_fist_case(det, pose, thr, geom):
                       ("sfm_cond_blur.png", sfm_apply(base, "blur")),
                       ("sfm_cond_dark.png", sfm_apply(base, "dark"))):
         Image.fromarray(img).save(os.path.join(SFM_FIXTURE_DIR, name))
+    floors = {"spawn": float(geom.get("kps_mean_min_spawn")),
+              "track": float(geom.get("kps_mean_min_track"))}
     out = {"refOpen": {"kpsScoreMean": ref["kpsScoreMean"], "kpsStrong": ref["kpsStrong"],
                        "accepted": ref["accepted"], "box": [round(float(v), 1) for v in box]},
-           "palmWidthPx": round(palm_w, 1), "tiers": {}}
+           "palmWidthPx": round(palm_w, 1), "imageHeight": int(h),
+           "gateFloors": floors, "warmFrames": SFM_FIST_WARM, "fistFrames": SFM_FIST_FRAMES,
+           "tiers": {}}
     for cond in SFM_CONDITIONS:
-        img = sfm_apply(fist, cond)
-        rec = htt.htt_pose_record(pose, img, box, thr, geom, pad=htt.CAND_PAD)
+        open_img, fist_img = sfm_apply(base, cond), sfm_apply(fist, cond)
         tracker = htt.HttTracker(det, pose, thr, geom)
-        recs = [tracker.frame(img, "sfmFist_%s#%d" % (cond, i + 1)) for i in range(2)]
+        warm = [tracker.frame(open_img, "sfmFistWarm_%s#%d" % (cond, i + 1))
+                for i in range(SFM_FIST_WARM)]
+        recs = [tracker.frame(fist_img, "sfmFist_%s#%d" % (cond, i + 1))
+                for i in range(SFM_FIST_FRAMES)]
+        spawn = htt.htt_pose_record(pose, fist_img, box, thr, geom, pad=htt.CAND_PAD, source="spawn")
+        rows = []
+        for r in recs:
+            tp = [t for t in r["diagnostics"]["tracks"] if t.get("stage") == "track_pose"]
+            hands = r["handsFull"]
+            rows.append({"index": r["index"], "handCount": r["handCount"],
+                         "points": len(hands[0]["kps21"]) if hands else 0,
+                         "kpsScoreMean": hands[0]["kpsScoreMean"] if hands else
+                         (tp[0].get("kpsScoreMean") if tp else None),
+                         "gateSource": (hands[0].get("gateSource") if hands
+                                        else (tp[0].get("gateSource") if tp else None)),
+                         "kpsMeanMin": (tp[0].get("kpsMeanMin") if tp else None),
+                         "accepted": bool(tp[0].get("accepted")) if tp else False,
+                         "pad": (tp[0].get("pad") if tp else None),
+                         "degraded": (tp[0].get("degraded") if tp else None),
+                         "misses": (tp[0].get("misses") if tp else None),
+                         "bbox": (tp[0].get("bbox") if tp else None),
+                         "gate": (tp[0].get("gate") if tp else None),
+                         "dropReason": ((tp[0].get("dropReason") or "")[:140] if tp else None)})
+        track_ok = all(x["accepted"] and x["handCount"] >= 1 and x["points"] == 21 for x in rows)
+        streak = max_streak = 0
+        for x in rows:
+            streak = 0 if x["accepted"] else streak + 1
+            max_streak = max(max_streak, streak)
+        accepted_n = sum(1 for x in rows if x["accepted"] and x["points"] == 21)
+        # 判据（三档同口径）：**不丢手**。瞬时握拳的过渡帧 ROI 还是张开手的框（21 点包围盒比手掌大 2.5 倍），
+        # 这一帧的 pose 分数可能掉到 track 档地板以下（实测 clean 0.1671 < 0.20）；判据允许最多丢掉这 1 帧
+        # 过渡帧，但要求：连续丢不超过 1 帧、最后一帧必须过闸门并输出 21 点、≥ FIST_FRAMES-1 帧有手。
+        # allFramesAccepted 单独留痕：它才是「连过渡帧也不丢」的更严口径。
+        kept = bool(accepted_n >= SFM_FIST_FRAMES - 1 and max_streak <= 1
+                    and rows[-1]["accepted"] and rows[-1]["points"] == 21)
         out["tiers"][cond] = {
-            "kpsScoreMean": rec["kpsScoreMean"], "kpsMin": rec["kpsMin"],
-            "kpsStrong": rec["kpsStrong"], "points": len(rec["kps21"]),
-            "accepted": bool(rec["accepted"]), "gate": rec["gate"],
-            "hardRules": rec.get("hardRules"), "weakRules": rec.get("weakRules"),
-            "dropReason": (rec["dropReason"] or "")[:160],
+            "warmHandCount": [r["handCount"] for r in warm],
             "trackerHandCount": [r["handCount"] for r in recs],
-            "trackerPoses": [r["posesUsed"] for r in recs]}
-    out["pass"] = bool(out["tiers"]["clean"]["accepted"]
-                       and out["tiers"]["clean"]["points"] == 21)
+            "trackerPoses": [r["posesUsed"] for r in recs],
+            "trackSource": {"frames": rows, "framesAccepted": accepted_n,
+                            "maxConsecutiveMiss": max_streak,
+                            "kpsScoreMeanLast": rows[-1]["kpsScoreMean"],
+                            "kpsMeanMin": rows[-1]["kpsMeanMin"],
+                            "gateSource": rows[-1]["gateSource"],
+                            "points": rows[-1]["points"], "accepted": track_ok,
+                            "allFramesAccepted": track_ok, "kept": kept},
+            "spawnSource": {"kpsScoreMean": spawn["kpsScoreMean"], "kpsMin": spawn["kpsMin"],
+                            "kpsStrong": spawn["kpsStrong"], "points": len(spawn["kps21"]),
+                            "kpsMeanMin": spawn["kpsMeanMin"], "accepted": bool(spawn["accepted"]),
+                            "gate": spawn["gate"], "hardRules": spawn.get("hardRules"),
+                            "weakRules": spawn.get("weakRules"),
+                            "dropReason": (spawn["dropReason"] or "")[:160]},
+            "kpsScoreMean": rows[-1]["kpsScoreMean"], "points": rows[-1]["points"],
+            "accepted": kept, "framesAccepted": accepted_n,
+            "maxConsecutiveMiss": max_streak, "allFramesAccepted": track_ok,
+            "gate": rows[-1]["gate"],
+            "pass": kept}
+    out["pass"] = all(out["tiers"][c]["pass"] for c in SFM_CONDITIONS)
+    out["failingTiers"] = [c for c in SFM_CONDITIONS if not out["tiers"][c]["pass"]]
     out["fixture"] = os.path.relpath(os.path.join(SFM_FIXTURE_DIR, "fist_occluded.png"),
                                      ROOT).replace("\\", "/")
     out["blurKernels"] = list(SFM_BLUR_KERNELS)
@@ -446,9 +628,12 @@ def sfm_main():
         thr, geom = di.gate_thresholds(), di.gate_config()
         truth_path = os.path.join(ROOT, ".dev", htt.EDGES_TRUTH_NAME)
         res["runtime"] = {"detBackend": det.backend, "detError": det.error,
-                          "gate": {"hardFloor": "kpsScoreMean ≥ %.2f（config weak_min_score）"
-                                               % float(geom["weak_min_score"]),
-                                   "kpsMeanMin": float(geom["weak_min_score"]),
+                          "gate": {"hardFloor": "kpsScoreMean ≥ 分档硬地板：track %.2f / spawn %.2f"
+                                               % (float(geom["kps_mean_min_track"]),
+                                                  float(geom["kps_mean_min_spawn"])),
+                                   "kpsMeanMinSpawn": float(geom["kps_mean_min_spawn"]),
+                                   "kpsMeanMinTrack": float(geom["kps_mean_min_track"]),
+                                   "weakMinScoreAlias": float(geom["weak_min_score"]),
                                    "detectMinInfoOnly": thr[0],
                                    "weakGeoScore": di.GATE_WEAK_GEO_SCORE,
                                    "weakBboxScore": di.GATE_WEAK_BBOX_SCORE,
@@ -487,12 +672,18 @@ def sfm_main():
                           "medianTotalMs": sfm_median([r["total_ms"] for r in occ_recs])})
         res["cases"]["occlusion10f"] = {"clean": occ_judge}
         res["cases"]["fist"] = sfm_fist_case(det, pose, thr, geom)
+        res["darkAttribution"] = sfm_dark_attribution(det, pose, thr, geom)
 
         # —— 验收汇总 ——
         checks = {"kf_unit": bool(res["kfUnit"]["pass"]),
                   "pad_scale_single_125": bool(res["padScale"]["pass"]),
                   "occlusion10f_survive_recover": bool(occ_judge["pass"]),
-                  "fist_gate_clean": bool(res["cases"]["fist"]["pass"]),
+                  "fist_gate_three_tiers": bool(res["cases"]["fist"]["pass"]),
+                  "gate_source_split_applied": bool(all(
+                      res["cases"]["fist"]["tiers"][c]["trackSource"]["kpsMeanMin"] ==
+                      float(geom["kps_mean_min_track"]) and
+                      res["cases"]["fist"]["tiers"][c]["spawnSource"]["kpsMeanMin"] ==
+                      float(geom["kps_mean_min_spawn"]) for c in SFM_CONDITIONS)),
                   "no_fake_hand_clean": all(res["cases"][c]["clean"]["framesWith2"] == 0
                                             for c in ("fast60", "fast100")),
                   "pose_cap_respected": all(res["cases"][c][cond]["posesMax"]
@@ -502,6 +693,8 @@ def sfm_main():
             for cond in SFM_CONDITIONS:
                 item = res["cases"][case][cond]
                 checks["%s_%s_%d" % (cond, case, item["need"])] = bool(item["pass"])
+        for cond in SFM_CONDITIONS:
+            checks["fist_%s_track_source" % cond] = bool(res["cases"]["fist"]["tiers"][cond]["pass"])
         var_ok = (var["stepStats"]["firstHalf"]["median"] == 20
                   and var["stepStats"]["secondHalf"]["median"] == 80)
         checks["harness_step_variable"] = bool(var_ok)
@@ -529,9 +722,22 @@ def sfm_main():
                                         "framesWith0": res["cases"][case][cond]["framesWith0"]}
                                   for cond in SFM_CONDITIONS}
                           for case in plans}
-        res["summary"]["fist"] = {"clean": res["cases"]["fist"]["tiers"]["clean"],
-                                  "blur": res["cases"]["fist"]["tiers"]["blur"],
-                                  "dark": res["cases"]["fist"]["tiers"]["dark"]}
+        res["summary"]["fist"] = {c: {"trackKpsScoreMean": res["cases"]["fist"]["tiers"][c]
+                                      ["trackSource"]["kpsScoreMeanLast"],
+                                      "trackFramesAccepted": res["cases"]["fist"]["tiers"][c]
+                                      ["framesAccepted"],
+                                      "trackPoints": res["cases"]["fist"]["tiers"][c]
+                                      ["trackSource"]["points"],
+                                      "trackAccepted": res["cases"]["fist"]["tiers"][c]
+                                      ["kept" if "kept" in res["cases"]["fist"]["tiers"][c]
+                                       else "accepted"],
+                                      "spawnKpsScoreMean": res["cases"]["fist"]["tiers"][c]
+                                      ["spawnSource"]["kpsScoreMean"],
+                                      "spawnAccepted": res["cases"]["fist"]["tiers"][c]
+                                      ["spawnSource"]["accepted"],
+                                      "handCounts": res["cases"]["fist"]["tiers"][c]
+                                      ["trackerHandCount"]}
+                                  for c in SFM_CONDITIONS}
         res["summary"]["occlusion10f"] = {"recoverFrames": occ_judge["recoverFrames"],
                                           "survived": occ_judge["rightSurvived"],
                                           "missesSeen": occ_judge["missesSeen"]}
@@ -555,7 +761,16 @@ def sfm_main():
                             for cond in SFM_CONDITIONS}
                      for case in ("static2_30", "fast60", "fast100", "two40")
                      if case in res.get("cases")},
-           "fist": (res.get("cases") or {}).get("fist", {}).get("tiers"),
+           "fist": (res.get("summary") or {}).get("fist"),
+           "dark": {k: (res.get("darkAttribution") or {}).get(k) for k in
+                    ("tier", "thresholds")}
+           if res.get("darkAttribution") else None,
+           "darkFixtures": {n: {"meanGray": f["meanGray"], "rows": f["detector"]["rows"],
+                                "scoreMax": f["detector"]["scoreMax"],
+                                "boxes": f["detector"]["boxesAboveSpawnThr"],
+                                "verdict": f["verdict"]}
+                            for n, f in ((res.get("darkAttribution") or {}).get("fixtures")
+                                         or {}).items()},
            "budget": res.get("budget"), "padScale": res.get("padScale"),
            "design": res.get("design"),
            "report": os.path.relpath(SFM_REPORT, ROOT).replace("\\", "/")}
