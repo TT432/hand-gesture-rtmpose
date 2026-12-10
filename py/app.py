@@ -6,6 +6,7 @@
 import collections
 import json
 import os
+import queue
 import statistics
 import sys
 import threading
@@ -18,7 +19,8 @@ PY_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, PY_DIR)
 
 import cams as cam_mod  # noqa: E402
-from fold import FINGERS, FOUR, FoldClassifier, finger_metrics  # noqa: E402
+from fold import (FINGERS, FOUR, FoldClassifier, finger_metrics,  # noqa: E402
+                  fold_default_open_ref, fold_score_array)
 from handedness import hn_compute_handedness  # noqa: E402
 from match import frame_feature, match_num, rolling_matcher, template_from  # noqa: E402
 from track import TRK_BACKENDS, HandTracker  # noqa: E402
@@ -61,7 +63,10 @@ PROBE_FRAMES_MAX = 300
 REALTIME_TTA_OFF_MS = 40.0   # 稳态帧耗时（检测+折叠）超过它就关 flip TTA
 REALTIME_TTA_WARMUP = 8      # 前 8 帧含冷启/标定，不参与判定
 REALTIME_TTA_WINDOW = 10     # 稳态取最近 10 帧的中位数
-STEPS_MAX = 64               # 实时路径「检测+折叠」耗时的定长历史（只喂 app_tta_guard）
+STEPS_MAX = 64               # 实时路径「检测耗时 tDetect」的定长历史（只喂 app_tta_guard）
+APP_MATCH_EVERY_N = 2        # DTW 匹配最多每 N 帧一次，其余帧沿用上次匹配结果
+APP_REC_NAME_TIMEOUT_MS = 30000.0
+APP_REC_NAME_PROMPT = "终端输入模板名，回车确认，空值取消"
 RECORD_HANDEDNESS_HINT = "手性未定，请手掌朝向摄像头后再按 R"
 PROBE_SHOT = "_shots/camera-probe.png"
 PROBE_SHOTS = ("_shots/selfprobe-0.png", "_shots/selfprobe-1.png", "_shots/selfprobe-2.png")
@@ -126,14 +131,21 @@ class DemoApp:
         self.calib_done = not cfg["calibrate_on_start"]
         self.last_push_ms = -1e9
         self.push_interval = 1000.0 / max(1.0, float(cfg["sample_hz"]))
+        self.frame_i = 0        # 帧序号：DTW 降频用（每 APP_MATCH_EVERY_N 帧才真算一次）
+        self.last_match = None  # 末次真算出来的匹配结果（降频帧沿用）
         # 实时路径用 flip_tta_video，离线图片模式仍用 flip_tta；实时路径稳态过慢时会在循环里自动关掉
         video = str(cfg.get("mode")) in ("camera", "camera_probe")
         tta = cfg.get("flip_tta_video" if video else "flip_tta")
         if tta is not None:
             self.tracker.flip_tta = bool(tta)
 
-    def calib_tick(self, kps, wall_ms):
-        """疑似张开手（四指 angle_ext 均 < 35°）连续 30 帧 → calibrate()。"""
+    def calib_tick(self, kps, wall_ms, weak=False, kps_score=None):
+        """疑似张开手连续 30 帧 → calibrate()。
+
+        采样条件（全部满足才进样本，否则清空已攒样本）：四指 angle_ext 均 < 35°、
+        本帧不是弱手（weak）、21 点置信度均值 ≥ finger_kps_min、拇指未判折叠。
+        后两项防止「掌心朝侧、拇指内收、关键点塌缩」的帧混进张开手参考。
+        """
         if self.calib_done:
             return
         if self.calib_deadline is None:
@@ -143,24 +155,33 @@ class DemoApp:
             self.calib_state = "使用默认判据"
             print("使用默认判据", flush=True)
             return
-        if kps is None:
+        if kps is None or weak:
+            self.calib_frames = []
+            return
+        scores = fold_score_array(kps_score)
+        if sum(scores) / len(scores) < float(self.clf.conf_min):
             self.calib_frames = []
             return
         metrics = finger_metrics(kps)
-        if all(float(metrics[name]["angle_ext"]) < OPEN_ANGLE_MAX for name in FOUR):
-            self.calib_frames.append(np.array(kps, dtype=np.float32, copy=True))
-            if len(self.calib_frames) >= CALIB_FRAMES:
-                ok = self.clf.calibrate(self.calib_frames)
-                self.calib_done = True
-                self.calib_state = "标定完成" if ok else "使用默认判据"
-                print(self.calib_state, flush=True)
-        else:
+        if not all(float(metrics[name]["angle_ext"]) < OPEN_ANGLE_MAX for name in FOUR):
             self.calib_frames = []
+            return
+        thumb = self.clf.states(kps, kps_score=kps_score)["thumb"]
+        if thumb["folded"]:   # 拇指内收 ≠ 张开手：沿用 fold.py 的三 cue 判据，不加新阈值
+            self.calib_frames = []
+            return
+        self.calib_frames.append(np.array(kps, dtype=np.float32, copy=True))
+        if len(self.calib_frames) >= CALIB_FRAMES:
+            ok = self.clf.calibrate(self.calib_frames)
+            self.calib_done = True
+            self.calib_state = "标定完成" if ok else "使用默认判据"
+            print(self.calib_state, flush=True)
 
     def step(self, frame_bgr, t_ms, wall_ms, timing=None):
         """单帧：返回 hands/kps/handedness/states/folds/folded/match/dropped，不打印。
 
         timing 传入 dict 时写入 "tDetect"（检测+flip TTA 的耗时，ms）；其余片段由调用方计时。
+        DTW 匹配最多每 APP_MATCH_EVERY_N 帧算一次，其余帧沿用 self.last_match。
         """
         t_det0 = time.perf_counter()
         hands = self.tracker.detect(frame_bgr)
@@ -169,6 +190,7 @@ class DemoApp:
         dropped = int(self.tracker.dropped)
         if not hands:
             self.matcher.reset()
+            self.last_match = None
             self.calib_tick(None, wall_ms)
             return {"hands": 0, "kps": None, "handedness": "unknown", "states": None,
                     "folds": None, "folded": None, "match": None, "dropped": dropped,
@@ -176,7 +198,7 @@ class DemoApp:
         kps = hands[0]["kps"]
         kps_score = hands[0].get("kpsScore")
         weak = bool(hands[0].get("weak"))
-        self.calib_tick(kps, wall_ms)
+        self.calib_tick(kps, wall_ms, weak=weak, kps_score=kps_score)
         hn = hn_compute_handedness(kps)
         label = hn["label"]
         states = self.clf.states(kps, kps_score=kps_score)
@@ -188,9 +210,12 @@ class DemoApp:
         if t_ms - self.last_push_ms >= self.push_interval:
             self.matcher.push(frame_feature(kps), t_ms)
             self.last_push_ms = t_ms
-        hit = self.matcher.match(self.templates, label, t_ms)
-        match = ({"name": hit["template"]["name"], "score": round(hit["score"], 4)}
-                 if hit else None)
+        self.frame_i += 1
+        if (self.frame_i - 1) % max(1, int(APP_MATCH_EVERY_N)) == 0:
+            hit = self.matcher.match(self.templates, label, t_ms)
+            self.last_match = ({"name": hit["template"]["name"], "score": round(hit["score"], 4)}
+                               if hit else None)
+        match = self.last_match
         return {"hands": 1, "kps": kps, "handedness": label, "states": states,
                 "folds": folds, "folded": folded, "match": match, "dropped": dropped,
                 "weak": weak, "path": self.tracker.last_path}
@@ -199,6 +224,7 @@ class DemoApp:
         tpl = template_from(name, label, frames, duration_ms)
         self.templates.append(tpl)
         self.matcher.reset()
+        self.last_match = None
         return tpl_store.save(self.templates), tpl
 
     def drop_last_template(self):
@@ -207,6 +233,7 @@ class DemoApp:
         gone = self.templates.pop()
         tpl_store.save(self.templates)
         self.matcher.reset()
+        self.last_match = None
         return gone
 
 
@@ -544,7 +571,10 @@ def app_probe_labels(app, res, curls, folded):
 
 
 def app_tta_guard(app, steps_ms):
-    """实时路径：稳态（最近 10 帧中位数）帧耗时 > 40ms → 关 flip TTA（只留单次推理）。"""
+    """实时路径：稳态（最近 10 帧中位数）检测耗时 tDetect > 40ms → 关 flip TTA（只留单次推理）。
+
+    只吃 tDetect：flip TTA 改的正是检测耗时；折叠/DTW 匹配的耗时与本开关无关，混进来会误关。
+    """
     if not app.tracker.flip_tta or len(steps_ms) < REALTIME_TTA_WARMUP:
         return None
     med = statistics.median(list(steps_ms)[-REALTIME_TTA_WINDOW:])
@@ -638,12 +668,12 @@ def app_run_camera_probe(app):
                 roi["miss" if calls >= 2 else "none"] += 1
             else:
                 roi["none"] += 1
-            off = app_tta_guard(app, times)
-            if off is not None and tta["offAt"] is None:
-                tta["offAt"], tta["offMs"] = i, round(float(off), 2)
             seg["tTotal"] = (time.perf_counter() - t_r0) * 1000.0
             for key in segs:
                 segs[key].append(seg[key])
+            off = app_tta_guard(app, segs["tDetect"])   # 只按检测耗时判稳态，不含折叠/匹配
+            if off is not None and tta["offAt"] is None:
+                tta["offAt"], tta["offMs"] = i, round(float(off), 2)
             line = json.dumps({"i": i, "w": w, "h": h, "meanLuma": round(luma, 2),
                                "hands": res["hands"], "handedness": res["handedness"],
                                "dropped": res["dropped"], "folds": curls, "folded": folded,
@@ -704,28 +734,88 @@ def app_record_start(rec, res, t_ms, cfg):
 
 
 def app_record_finish(app, rec, cfg):
-    """录制到点：读名字 → 写模板；模板写入异常只提示一句，程序继续跑。"""
+    """录制到点：不再阻塞读名字，返回待命名请求（由 app_rec_name_poll 在主循环里非阻塞收取）。"""
     rec["active"] = False
     frames, hand = rec["frames"], rec["hand"]
     rec["frames"] = []
     if not frames:
         print("录制失败：无有效帧", file=sys.stderr, flush=True)
         return None
+    print(APP_REC_NAME_PROMPT, flush=True)
+    return {"on": True, "hand": hand, "frames": frames,
+            "duration": int(round(float(cfg["record_seconds"]) * 1000))}
+
+
+def app_rec_name_worker(name_q):
+    """常驻守护线程体：读终端一行投进队列；EOF / Ctrl-C 直接退出线程。"""
+    while True:
+        try:
+            line = input()
+        except (EOFError, KeyboardInterrupt):
+            return
+        name_q.put(line)
+
+
+def app_rec_name_start():
+    """起常驻 daemon 输入线程；返回队列（线程随进程退出，不阻塞）。"""
+    name_q = queue.Queue()
+    threading.Thread(target=app_rec_name_worker, args=(name_q,), daemon=True,
+                     name="app_rec_name").start()
+    return name_q
+
+
+def app_rec_name_drain(name_q):
+    """扔掉开录前残留的终端输入，免得上一轮的旧行被当成本次模板名。"""
+    while True:
+        try:
+            name_q.get_nowait()
+        except queue.Empty:
+            return
+
+
+def app_rec_name_poll(app, pending, t_ms, name_q):
+    """每帧非阻塞收名字：非空 → add_template；空值/超时 → 取消并重置匹配器。
+
+    返回 (状态文字, 是否重置 fps 帧窗口)；pending 未激活时返回 (None, False)，不做任何阻塞读。
+    """
+    if not pending.get("on"):
+        return None, False
     try:
-        name = input("模板名字: ").strip()
-    except (EOFError, KeyboardInterrupt):
-        name = ""
+        raw = name_q.get_nowait()
+    except queue.Empty:
+        if t_ms < float(pending.get("until") or 0.0):
+            return "等待模板名", False
+        raw = ""
+    pending["on"] = False
+    name = str(raw or "").strip()
     if not name:
-        print("已取消录制", flush=True)
-        return None
-    duration = int(round(float(cfg["record_seconds"]) * 1000))
+        app.matcher.reset()
+        app.last_match = None
+        print("已取消录制（空名或超时）", flush=True)
+        return "已取消录制", True
     try:
-        path, tpl = app.add_template(name, hand, frames, duration)
+        path, tpl = app.add_template(name, pending["hand"], pending["frames"],
+                                     pending["duration"])
     except ValueError as exc:
+        app.matcher.reset()
+        app.last_match = None
         print("模板未保存：%s（已跳过本次录制，程序继续）" % exc, flush=True)
-        return None
+        return "模板未保存", True
     print("已保存模板 %s → %s" % (tpl["name"], path), flush=True)
-    return tpl
+    return "已保存模板 %s" % tpl["name"], True
+
+
+def app_calib_reset(app):
+    """K 键：清空标定样本与结果，重新进入「标定中」（可反复重标）。"""
+    app.calib_done = False
+    app.calib_frames = []
+    app.calib_deadline = None
+    app.calib_state = "重新标定"
+    app.clf.calibrated = False
+    app.clf.calib_frames = 0
+    app.clf.open_ref = fold_default_open_ref()
+    print("重新标定：张开手对准摄像头（四指外张、拇指张开）约 1 秒", flush=True)
+    return app.calib_state
 
 
 def app_run_camera(app):
@@ -735,9 +825,11 @@ def app_run_camera(app):
     cap, index, _found, usable_idx = app_camera_start(cv2, cfg)
     show = bool(cfg["show_window"])
     rec = {"active": False, "until": 0.0, "frames": [], "hand": None}
+    pending = {"on": False, "until": 0.0, "frames": [], "hand": None, "duration": 0}
+    name_q = app_rec_name_start()
     t0 = time.perf_counter()
     frames_at = []
-    steps = collections.deque(maxlen=STEPS_MAX)   # 每帧「检测+折叠」耗时，给 app_tta_guard 判稳态
+    steps = collections.deque(maxlen=STEPS_MAX)   # 每帧 tDetect 耗时，给 app_tta_guard 判稳态
     fails = 0
     title_index = None   # 窗口标题只在摄像头 index 变化时设置一次
     try:
@@ -749,10 +841,10 @@ def app_run_camera(app):
                     app_camera_error(index, "连续 %d 帧读取失败" % fails)
                 continue
             fails = 0
-            t1 = time.perf_counter()
             t_ms = (time.perf_counter() - t0) * 1000.0
-            res = app.step(frame, t_ms, t_ms)
-            steps.append((time.perf_counter() - t1) * 1000.0)
+            seg = {}
+            res = app.step(frame, t_ms, t_ms, timing=seg)
+            steps.append(float(seg.get("tDetect", 0.0)))
             app_tta_guard(app, steps)
             frames_at.append(t_ms)
             while len(frames_at) > 31:
@@ -764,15 +856,25 @@ def app_run_camera(app):
                 if res["kps"] is not None and res["handedness"] == rec["hand"]:
                     rec["frames"].append(frame_feature(res["kps"]))
                 if t_ms >= rec["until"]:
-                    app_record_finish(app, rec, cfg)
+                    req = app_record_finish(app, rec, cfg)
+                    if req:
+                        req["until"] = t_ms + APP_REC_NAME_TIMEOUT_MS
+                        pending.update(req)
+            _name_state, frames_reset = app_rec_name_poll(app, pending, t_ms, name_q)
+            if frames_reset:
+                frames_at = []   # 取消/保存后旧帧时间轴已无意义，FPS 重新起算
 
             if show:
                 zh = {"left": "左手", "right": "右手"}.get(res["handedness"], "未知")
                 fh, fw = frame.shape[:2]
+                if pending["on"]:
+                    rec_text = APP_REC_NAME_PROMPT
+                elif rec["active"]:
+                    rec_text = "录制中 %.1fs" % max(0.0, (rec["until"] - t_ms) / 1000.0)
+                else:
+                    rec_text = ""
                 info = {"fps": fps, "calib": app.calib_state, "handedness_zh": zh,
-                        "cam": "CAM %d %dx%d" % (index, fw, fh),
-                        "record": "录制中 %.1fs" % max(0.0, (rec["until"] - t_ms) / 1000.0)
-                        if rec["active"] else ""}
+                        "cam": "CAM %d %dx%d" % (index, fw, fh), "record": rec_text}
                 app_draw(frame, res, info)
                 cv2.imshow(WINDOW_TITLE, frame)
                 if index != title_index:
@@ -781,8 +883,11 @@ def app_run_camera(app):
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), ord("Q"), 27):
                     break
-                if key in (ord("r"), ord("R")) and not rec["active"]:
-                    app_record_start(rec, res, t_ms, cfg)
+                if key in (ord("r"), ord("R")) and not rec["active"] and not pending["on"]:
+                    if app_record_start(rec, res, t_ms, cfg):
+                        app_rec_name_drain(name_q)
+                if key in (ord("k"), ord("K")):
+                    app_calib_reset(app)
                 if key in (ord("d"), ord("D")):
                     gone = app.drop_last_template()
                     print("已删除模板 %s" % (gone["name"] if gone else "（无）"), flush=True)
