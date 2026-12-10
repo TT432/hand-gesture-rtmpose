@@ -17,7 +17,9 @@ c2 色域：di.di_rgb_to_bgr 把 RGB(200,100,50) 换成 BGR(50,100,200)（旧版
 c3 dtype：trt_backend._np_dtype 覆盖 float32/float16/int32/int64/uint8/int8/bool（含 DataType.* 写法），
    未知类型抛 TRTUnsupportedDtype（旧版 INT64 静默回落 float32 → 显存只分配一半）。
 c4 输出顺序：TRTSession.run(output_names) 按请求顺序返回、未知名字/数量不符抛 ValueError（假 session，无 GPU）。
-c5 手性置信度门槛：5 个判据点分数压到 0.1 → unknown/conf 0.0 并注明原因；夹具 → 与无门槛结果一致。
+c5 手性分数门槛（v1.1 统计口径）：5 点全压 0.10 → unknown/conf 0.0 且原因写明均值判据；3 点压 0.08
+   （均值仍达标、点数不达标）→ unknown 且原因写明点数判据；参数放行后可恢复；夹具单帧与纯几何逐字段一致。
+c6 手性时序票决语义（纯函数）：多数票口径、新建 track 首帧直接采用、连续 7 帧无多数才 unknown。
 临时目录落 .dev/smoke_fixes/（不入库），跑完删除；不碰 py/models、py/engines、py/config.json。
 """
 import json
@@ -127,6 +129,20 @@ def sfx_track(cid, box, rec):
             "pose_ms": rec["pose_ms"], "bornAt": 0}
 
 
+def sfx_no_relocalize(fn):
+    """在关掉局部重定位的口径下调用 fn()。
+
+    stub 检测器是坐标盲的（把 crop 坐标当原图坐标返回），局部重定位会把候选映射到错误位置——那不是
+    b5 要验的「僵尸 track 关联」语义。局部重定位本身由 hand_track_two 的 pan/reloc 用例覆盖。
+    """
+    saved = htt.RELOCALIZE
+    htt.RELOCALIZE = False
+    try:
+        return fn()
+    finally:
+        htt.RELOCALIZE = saved
+
+
 def sfx_case_zombie(pose, thr, geom, img, box):
     """b5：misses 恰好到 MISS_KILL 的僵尸 track 不许吞掉同位置候选（同场景跑修复前/后两遍做 A/B）。"""
     def run(linkable):
@@ -135,7 +151,7 @@ def sfx_case_zombie(pose, thr, geom, img, box):
         tracker.tracks = [sfx_track(1, box, htt.htt_pose_record(pose, img, box, thr, geom))]
         tracker.next_id = 2
         tracker.last_detect = -(10 ** 6)                 # 保证本帧一定触发检测
-        rec = tracker.frame(img, "sfxZombie")
+        rec = sfx_no_relocalize(lambda: tracker.frame(img, "sfxZombie"))
         cands = [c for win in rec["diagnostics"]["windows"] for c in win["cands"]]
         linked = [c for c in cands if c.get("stage") == "linked"]
         return {"handCount": rec["handCount"], "trackCount": rec["trackCount"],
@@ -392,32 +408,81 @@ def sfx_case_out_order():
 
 
 def sfx_case_handedness(pose, thr, geom, img, box):
-    """c5：手性置信度门槛——判据 5 点低分必须 unknown，正常夹具仍与无门槛结果完全一致。"""
+    """c5：手性判据分数门槛（v1.1 统计口径）——均值/点数两条判据各自拦人，夹具单帧不改标签。
+
+    旧口径「5 点最小值 ≥0.30」在慢速移动时把正常手判成 unknown（个别指根分数掉到 0.30 以下），
+    改成「5 点均值 ≥0.20 且至少 4 点 ≥0.12」：这里同时验两条判据各自能拦住退化分数、能被参数放行、
+    以及夹具单帧上与纯几何结果逐字段一致（门槛不触发时不允许改变任何字段）。
+    """
     rec = htt.htt_pose_record(pose, img, box, thr, dict(geom, min_area_ratio=htt.PREGATE_MIN_AREA))
     pts = [list(p) for p in rec["kps21"]]
-    legacy = hn.hn_compute_handedness(pts, kps_min=None)     # 原行为：无门槛
-    gated = hn.hn_compute_handedness(pts)                    # 新行为：0.30 门槛
+    geo = hn.hn_geometry(pts)                                # 纯几何：分数门槛完全不参与
+    gated = hn.hn_compute_handedness(pts)                    # 现行口径
     low = [list(p) for p in pts]
-    for i in hn.CAST_POINTS:
-        low[i][2] = 0.1
+    for i in hn.CAST_POINTS:                                 # 5 点全压到 0.10 → 均值与点数都不达标
+        low[i][2] = 0.10
     low_res = hn.hn_compute_handedness(low)
-    lowered = hn.hn_compute_handedness(low, kps_min=0.05)    # 阈值可覆盖 → 重新放行
-    pick = ("label", "confidence", "reason", "cross", "sinTheta", "lowCastPoints")
+    few = [list(p) for p in pts]
+    for i in hn.CAST_POINTS[:3]:                             # 3 点压到 0.11 → 均值仍达标、点数不达标
+        few[i][2] = 0.11
+    few_res = hn.hn_compute_handedness(few)
+    lowered = hn.hn_compute_handedness(few, mean_min=0.05, point_min=0.01, count_min=1)
+    params = hn.hn_cast_params()
+    pick = ("label", "confidence", "reason", "castMean", "lowCastPoints", "castPass")
 
     def cut(d):
         return {k: d.get(k) for k in pick}
 
-    return {"castScores": gated.get("castScores"), "legacy": cut(legacy), "gated": cut(gated),
-            "lowScores": cut(low_res), "lowScoresOverride0_05": cut(lowered),
+    return {"castScores": gated.get("castScores"), "castParams": params,
+            "geometry": cut(geo), "gated": cut(gated), "allLow_0_10": cut(low_res),
+            "threeLow_0_08": cut(few_res), "threeLow_overridden": cut(lowered),
             "poseAccepted": rec["accepted"], "kpsScoreMean": rec["kpsScoreMean"],
-            "pass": (legacy["label"] in ("left", "right")
-                     and gated["label"] == legacy["label"]
-                     and gated["confidence"] == legacy["confidence"]
+            "configMatch": (params["mean_min"] == 0.20 and params["point_min"] == 0.12
+                            and params["count_min"] == 4),
+            "pass": (geo["label"] in ("left", "right")
+                     and gated["label"] == geo["label"]
+                     and gated["confidence"] == geo["confidence"]
+                     and gated["castPass"] and gated["lowCastPoints"] == []
                      and low_res["label"] == "unknown" and low_res["confidence"] == 0.0
-                     and low_res["lowCastPoints"] == list(hn.CAST_POINTS)
-                     and "low score" in (low_res["reason"] or "")
-                     and lowered["label"] == legacy["label"]
-                     and lowered["confidence"] == legacy["confidence"])}
+                     and len(low_res["lowCastPoints"]) == len(hn.CAST_POINTS)
+                     and "mean" in (low_res["reason"] or "")
+                     and few_res["label"] == "unknown" and len(few_res["lowCastPoints"]) == 3
+                     and "low points" in (few_res["reason"] or "")
+                     and "mean" not in (few_res["reason"] or "")
+                     and few_res["castMean"] >= 0.20
+                     and lowered["label"] == geo["label"]
+                     and params["mean_min"] == 0.20 and params["point_min"] == 0.12
+                     and params["count_min"] == 4)}
+
+
+def sfx_case_vote():
+    """c6：手性时序票决的语义（纯函数，不开模型/不用夹具）。
+
+    口径：left/right 在票窗（7 帧）内占比 ≥0.5 才算稳定，取多数；新建 track 首帧只有一个样本也必须
+    直接采用（不等 7 帧）；连续 7 帧都取不出多数才对外 unknown。
+    """
+    cases = {"steadyLeft": ["left"] * 7,
+             "oneUnknownInSeven": ["left"] * 6 + ["unknown"],
+             "threeUnknownInSeven": ["left"] * 4 + ["unknown"] * 3,
+             "fourUnknownInSeven": ["left"] * 3 + ["unknown"] * 4,
+             "sevenUnknown": ["unknown"] * 7,
+             "firstFrameRight": ["right"],
+             "flipMinority": ["left"] * 5 + ["right"] * 2,
+             "flipMajority": ["left"] * 3 + ["right"] * 4,
+             "windowTrimsOldest": ["right"] + ["left"] * 7}
+    want = {"steadyLeft": "left", "oneUnknownInSeven": "left", "threeUnknownInSeven": "left",
+            "fourUnknownInSeven": "unknown", "sevenUnknown": "unknown",
+            "firstFrameRight": "right", "flipMinority": "left", "flipMajority": "right",
+            "windowTrimsOldest": "left"}
+    rows = {k: {"label": htt.htt_vote_labels(v)[0], "want": want[k],
+                "detail": htt.htt_vote_labels(v)[1]} for k, v in cases.items()}
+    track = {"votes": []}
+    pushed = [htt.htt_vote_push(track, lab)[0] for lab in ["left", "left", "unknown", "right"]]
+    return {"wrong": [k for k, v in rows.items() if v["label"] != v["want"]], "rows": rows,
+            "pushSeq": pushed, "pushWindow": track.get("votes"),
+            "pass": all(v["label"] == v["want"] for v in rows.values())
+                    and pushed == ["left", "left", "left", "left"]
+                    and track["votes"] == ["left", "left", "unknown", "right"]}
 
 
 def sfx_boxes(det, img):
@@ -448,6 +513,7 @@ def main():
         res["cases"]["c2_rgb_bgr"] = sfx_case_rgb_bgr()
         res["cases"]["c3_np_dtype"] = sfx_case_dtype()
         res["cases"]["c4_out_order"] = sfx_case_out_order()
+        res["cases"]["c6_vote"] = sfx_case_vote()
         if len(boxes) >= 1:
             res["cases"]["c5_handedness"] = sfx_case_handedness(pose, thr, geom, img, boxes[0])
         if len(boxes) >= 2:

@@ -31,6 +31,16 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    spawn_rejected_reason 计数暴露为什么没建起来。跟踪阶段（crop 自 track 的 pose）不做任何面积/宽高比
    过滤：track 已经过闸门验证，面积闸门只属于检测准入与候选验证。
 
+⑤ 手性时序票决（真机反馈①：慢速移动时手性变 unknown 是单点分数抖动，不是方向变了）：每个 track 维护
+   最近 VOTE_WINDOW(7) 帧的 left/right/unknown 序列，对外标签取多数——left/right 占比 ≥ VOTE_MIN_RATIO
+   (0.5) 才算稳定，连续 7 帧都取不出多数才对外报 unknown。track 新建立时直接用当帧结果（n=1 占比 1.0，
+   不等 7 帧）。当帧原始标签留在 handedness.labelRaw，票窗明细进 handedness.vote。
+⑥ 局部区域重定位（真机反馈②：快速移动直接掉手）：某 track misses ≥ 1 且本帧触发检测时，先在它上一帧
+   bbox × RELOCALIZE_PAD(2.5) 的局部区域检测（裁出来按检测器 320 输入等比例缩放，实测等效放大 2 倍以上，
+   见诊断里的 magVsFull），候选过闸门就**就地重锚**该 track（不新增 track、不清票窗）；局部无候选或候选
+   都过不了闸门才回退全帧检测。detectFrames 口径不变（局部成功反而跳过全帧），逐帧诊断带
+   relocalize_attempt / relocalize_ok。
+
 离线验收（py_run target=.venv-trt path=py/hand_track_two.py）：单手 fixture、双手旋转合成图、双手 30 帧
 抖动序列（frames_with_2hands ≥ 27）、单手 30 帧抖动序列（任何一帧都不许 2 只手）、同手嵌套框用例（只
 接受 1 只）、退化序列（中途抽掉一只手 10 帧，不许出假手），以及 acceptance 段的 5 条硬验收：a 单手 30
@@ -42,6 +52,7 @@ prune、遮挡结束 2 帧内恢复两只手）、e 单手 50 帧检测器触发
 实现零复制语义。
 """
 import json
+import math
 import os
 import statistics
 import sys
@@ -126,6 +137,24 @@ ACC_OCC_RECOVER = 2             # 遮挡结束 2 帧内恢复两只手
 ACC_SINGLE_50 = 50
 ACC_SINGLE_DETECT_MAX = 15
 JITTER = ((0, 0), (3, 1), (-2, 2), (1, -3), (-3, -1), (2, 3), (-1, 1), (0, -2), (3, -3), (-2, 0))
+# —— 手性时序票决（真机反馈①：慢速移动时 unknown 成了常态）——
+VOTE_WINDOW = 7                 # 每个 track 的票窗帧数
+VOTE_MIN_RATIO = 0.5           # left/right 在票窗内占比 ≥0.5 才算稳定，否则对外 unknown
+# —— 局部区域重定位（真机反馈②：快速移动直接掉手）——
+RELOCALIZE_PAD = 2.5           # track miss 时的局部检测区域 = 上一帧 bbox × 2.5
+RELOCALIZE_MIN_SIDE = 48       # 局部区域最小边长（再小就别检测了）
+RELOCALIZE_CAND_MAX = 2        # 局部区域内最多验几个候选
+# 局部重定位开关：只有「坐标盲的 stub 检测器」用例要关掉（stub 把 crop 坐标当原图坐标返回，
+# 走局部路径会映射到错误位置，那不是被测语义）。真检测器路径永远开着。
+RELOCALIZE = True
+# —— 快速移动离线用例参数（合成平移，无运动模糊/曝光变化，不能替代真机）——
+PAN_STEP_SINGLE, PAN_FRAMES_SINGLE = 60, 60       # 单手：60 帧、每帧 60px
+PAN_STEP_TWO, PAN_FRAMES_TWO, PAN_MIN_ONE = 40, 60, 50   # 双手反向：60 帧里 ≥50 帧两只手
+PAN_MIN_SINGLE = 55                              # 单手快速：60 帧里 ≥55 帧 1 只手
+PAN_LEG = 6                                      # 三角波每条腿的帧数（amp = step*LEG）
+HN_SEQ_FRAMES, HN_SEQ_MIN_STABLE = 30, 29        # 手性慢速序列：30 帧，最多允许首帧 unknown
+HN_LOW_STREAK = VOTE_WINDOW                      # 反向用例：连续 7 帧分数压到 0.10 以下必须 unknown
+HN_WARM = 8                                      # 预热帧数（把票窗与 track 跑定，不计入统计）
 
 
 def htt_iou(a, b):
@@ -236,6 +265,148 @@ def htt_occupied_legacy(accepted, taken):              # noqa: ARG001 - 只给�
     return len(accepted)
 
 
+def htt_vote_labels(labels, window=VOTE_WINDOW, min_ratio=VOTE_MIN_RATIO):
+    """最近 window 帧标签 → 多数票；返回 (对外标签, 明细)。
+
+    规则：窗口内 left/right 任一占比 ≥ min_ratio 就取它；否则 unknown。窗口只吃**已经发生的帧**
+    （n ≤ window），所以 track 新建的第一帧 n=1、占比 1.0 → 直接采用当帧结果，不需要等 7 帧。
+    连续 window 帧都取不出多数（含全 unknown）才会对外 unknown。
+    """
+    seq = [lab if lab in ("left", "right") else "unknown" for lab in list(labels)[-int(window):]]
+    n = len(seq)
+    counts = {k: seq.count(k) for k in ("left", "right", "unknown")}
+    detail = {"window": int(window), "frames": n, "minRatio": float(min_ratio),
+              "counts": counts, "label": "unknown", "ratio": 0.0, "stable": False,
+              "raw": seq[-1] if seq else None}
+    if not n:
+        return "unknown", detail
+    for lab in ("left", "right"):
+        ratio = counts[lab] / float(n)
+        if ratio >= float(min_ratio):
+            detail.update({"label": lab, "ratio": round(ratio, 3), "stable": True})
+            return lab, detail
+    return "unknown", detail
+
+
+def htt_vote_push(tr, raw_label):
+    """把当帧原始手性压进 track 的票窗并刷新对外标签（tr["handednessLabel"]）。
+
+    原始标签（当帧几何结论）另存 tr["handednessRawLabel"]：canonical 诊断要看的是「检测到的手性」，
+    而对外报的是票决后的稳定标签，两者都必须留痕（否则没法证明门槛没被废掉）。
+    """
+    votes = list(tr.get("votes") or [])
+    votes.append(raw_label if raw_label in ("left", "right") else "unknown")
+    del votes[:-VOTE_WINDOW]
+    label, detail = htt_vote_labels(votes)
+    tr["votes"] = votes
+    tr["vote"] = detail
+    tr["handednessRawLabel"] = votes[-1]
+    tr["handednessLabel"] = label
+    return label, detail
+
+
+def htt_empty_stats():
+    """没跑全帧检测时的同形 stats：frame() / _miss_reason 无条件读这些键。"""
+    return {"rows": 0, "scoreMax": 0.0, "det_ms": 0.0, "scoreThr": SPAWN_SCORE_THR, "pool": 0,
+            "linked": 0, "fresh": 0, "verified": 0, "spawned": 0, "dedupePre": 0, "dedupePost": 0,
+            "pose_ms": 0.0, "areaTruncated": 0, "capDropped": [], "spawnRejected": {},
+            "evicted": []}
+
+
+def htt_relocalize_window(bbox, img_w, img_h, pad=RELOCALIZE_PAD):
+    """track bbox 外扩 pad 倍 → 局部检测区域（夹在画面内），返回 [x0, y0, x1, y1]。"""
+    cx, cy = (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
+    hw = max(1.0, bbox[2] - bbox[0]) * pad / 2.0
+    hh = max(1.0, bbox[3] - bbox[1]) * pad / 2.0
+    x0 = int(round(max(0.0, cx - hw)))
+    y0 = int(round(max(0.0, cy - hh)))
+    x1 = int(round(min(float(img_w), cx + hw)))
+    y1 = int(round(min(float(img_h), cy + hh)))
+    return [x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)]
+
+
+def htt_map_local(local_bbox, ox, oy):
+    """局部裁剪坐标 → 原图坐标：加回裁剪左上角偏移（检测器内部已把裁剪图还原到裁剪像素坐标）。"""
+    return [round(float(local_bbox[0]) + ox, 2), round(float(local_bbox[1]) + oy, 2),
+            round(float(local_bbox[2]) + ox, 2), round(float(local_bbox[3]) + oy, 2)]
+
+
+def htt_map_err(local_bbox, ox, oy, full_bbox):
+    """映射误差（px）：局部检测映射回原图的框 vs 同一只手在全帧检测里的框（中心距 + 边缘最大差）。
+
+    这是映射是否正确的真核验：漏加裁剪偏移时中心距会等于偏移量（几十~几百 px），正确实现只剩两次检测
+    输入的量化差（几个 px）。
+    """
+    mapped = htt_map_local(local_bbox, ox, oy)
+    dc = math.hypot((mapped[0] + mapped[2]) / 2.0 - (full_bbox[0] + full_bbox[2]) / 2.0,
+                    (mapped[1] + mapped[3]) / 2.0 - (full_bbox[1] + full_bbox[3]) / 2.0)
+    de = max(abs(a - b) for a, b in zip(mapped, full_bbox))
+    return {"mapped": mapped, "full": [round(float(v), 2) for v in full_bbox],
+            "centerPx": round(dc, 3), "edgePx": round(de, 3)}
+
+
+def htt_pan_shift(img, dx, dy):
+    """整图平移 + 边缘复制补边，pad 按位移自适应（hd2.shift_image 只补 8 px，60 px/帧会绕回）。"""
+    h, w = img.shape[:2]
+    px, py = max(8, abs(int(dx)) + 2), max(8, abs(int(dy)) + 2)
+    pad = np.pad(img, ((py, py), (px, px), (0, 0)), mode="edge")
+    return pad[py - int(dy):py - int(dy) + h, px - int(dx):px - int(dx) + w].copy()
+
+
+def htt_pan_offsets(frames, step, amp):
+    """单侧三角波位移表：位置在 [0, amp] 内折返，每帧位移恒为 step（保证合成手不出画面）。"""
+    amp = max(int(step), int(amp))
+    out, pos, sign = [], 0, 1
+    for _ in range(int(frames)):
+        out.append(pos)
+        nxt = pos + sign * step
+        if nxt > amp:                      # 折返：多出的部分从 amp 往回走，位移仍是 step
+            sign, nxt = -1, max(0, amp - (nxt - amp))
+        elif nxt < 0:
+            sign, nxt = 1, -nxt
+        pos = nxt
+    return out
+
+
+class HttFrameScoredPose:
+    """真 pose 的包装：按「当前帧号」把判据 5 点的分数改写成给定值（坐标不动）。
+
+    慢速移动的分数波动（0.15~0.28）与整段失效（<0.10）是手性门槛唯一的操纵变量：几何量保持真实，
+    所以标签翻转/unknown 只可能来自分数判据或票决，不可能是坐标被造出来的。
+    """
+
+    def __init__(self, real, fn):
+        self.real, self.fn, self.idx = real, fn, 0
+
+    def begin(self, i):
+        self.idx = int(i)
+
+    def infer(self, crop):
+        kps = np.array(self.real.infer(crop), copy=True)
+        for point in hn.CAST_POINTS:
+            val = self.fn(self.idx, point)
+            if val is not None:
+                kps[point, 2] = float(val)
+        return kps
+
+
+def htt_seq_labels(recs):
+    """逐帧每只手的对外手性 / 原始手性 / 判据 5 点分数（验收与证据都用它）。"""
+    rows = []
+    for r in recs:
+        hands = []
+        for h in r["handsFull"]:
+            hd = h.get("handedness") or {}
+            cast = [round(float(h["kps21"][i][2]), 4) for i in hn.CAST_POINTS]
+            hands.append({"trackId": h.get("trackId"), "label": hd.get("label"),
+                          "raw": hd.get("labelRaw"), "castScores": cast,
+                          "castMean": round(sum(cast) / len(cast), 4),
+                          "minCast": round(min(cast), 4),
+                          "vote": hd.get("vote")})
+        rows.append({"i": r["index"], "handCount": r["handCount"], "hands": hands})
+    return rows
+
+
 def htt_stub_det(boxes, scores):
     """构造一个假检测器（只用于离线用例）：detect() 直接吐给定框，其余口径与 hand_detect_two.Detector
     一致（cands 按分数降序、meta 有 rows/scoreMax/det_ms）。用于「同手两个嵌套框」这类输入构造。"""
@@ -302,6 +473,7 @@ class HttTracker:
                          "capHitFrames": 0, "capDroppedScores": [], "posesPerFrame": [],
                          "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {}, "evictedStale": 0,
                          "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0,
+                         "relocalizeAttempt": 0, "relocalizeOk": 0, "fullDetectFrames": 0,
                          "trackCount": {}, "secondMissReasons": {}}
 
     def _reject(self, why, bucket):
@@ -320,6 +492,9 @@ class HttTracker:
             return "pruned_after_pass(过闸门后连续 miss 达 %d 帧被删)" % MISS_KILL
         if dstats is None:
             return "no_detect(本帧冷却/定期未到，未跑检测器)"
+        if not (dstats.get("relocalize") or {}).get("fullDetectRan", True):
+            return ("relocalize_failed(局部重定位没成功，且本帧没跑全帧检测；局部尝试 %d 次)"
+                    % (dstats.get("relocalize") or {}).get("attempt", 0))
         rej = dstats.get("spawnRejected") or {}
         for stage, key in (("dedupe_post", "same_hand_duplicate(接受后判同手重复框)"),
                            ("gate", "detected_but_pose_gate(检测到但 21 点闸门没过)"),
@@ -344,13 +519,14 @@ class HttTracker:
               "misses": 0, "kps21": rec["kps21"], "kpsStrong": rec["kpsStrong"],
               "kpsScoreMean": rec["kpsScoreMean"], "kpsMin": rec["kpsMin"],
               "handedness": rec["handedness"], "source": "detect", "detScore": det_score,
-              "pose_ms": rec["pose_ms"], "bornAt": self.frame_idx}
+              "pose_ms": rec["pose_ms"], "bornAt": self.frame_idx, "votes": []}
+        htt_vote_push(tr, (rec["handedness"] or {}).get("label"))   # 新建 track 直接采用当帧结果
         self.next_id += 1
         self.tracks.append(tr)
         self.counters["spawnOk"] += 1
         return tr
 
-    def _detect_acquire(self, img, poses):
+    def _full_detect(self, img, poses):
         """跑一次整帧检测：候选 → 分数/几何预筛 → 同手去重（接受前）→ IoU 关联 →
         面积降序验前 12 个 → 同手去重（接受后）→ 建 track。"""
         h, w = img.shape[:2]
@@ -498,6 +674,111 @@ class HttTracker:
         stats["evicted"] = evicted
         return stats, poses, diag
 
+    def _relocalize(self, img, poses):
+        """局部区域重定位：对 misses ≥ 1 的 track，在它上一帧 bbox × RELOCALIZE_PAD 的局部区域检测。
+
+        为什么不是全帧：快速移动时全帧 320 输入里手只有很窄的像素，检测分数掉进噪声区；局部区域按检测器
+        320 等比例缩放后等效放大 2 倍以上（诊断里 magVsFull 是实测倍数）。候选过了 21 点闸门就**就地
+        重锚**该 track（bbox/kps/misses/hits 更新、手性票窗继续用同一条历史），不新增 track、不占新槽位。
+        返回 {"attempt", "ok", "windows", "poses", "pose_ms", "det_ms"}；attempt=0 表示没有需要重定位的
+        track（那就直接走全帧口径，行为与改动前一致）。
+        """
+        h, w = img.shape[:2]
+        st = {"attempt": 0, "ok": 0, "windows": [], "poses": 0, "pose_ms": 0.0, "det_ms": 0.0}
+        if not RELOCALIZE:
+            return st
+        full_scale = hd2.DET_SIZE / float(max(w, h))
+        pending = sorted([t for t in self.tracks if t["misses"] >= 1 and htt_track_linkable(t)],
+                         key=lambda t: (-t["misses"], t["id"]))
+        for tr in pending:
+            if poses + st["poses"] >= POSE_CAP_FRAME:
+                break
+            rect = htt_relocalize_window(tr["bbox"], w, h)
+            cw, ch = rect[2] - rect[0], rect[3] - rect[1]
+            if cw < RELOCALIZE_MIN_SIDE or ch < RELOCALIZE_MIN_SIDE:
+                continue
+            x0, y0 = rect[0], rect[1]
+            st["attempt"] += 1
+            local, meta = self.det.detect(img[y0:rect[3], x0:rect[2]], "local#%d" % tr["id"])
+            st["det_ms"] += meta["det_ms"]
+            win = {"window": "local#%d" % tr["id"], "trackId": tr["id"], "rect": rect,
+                   "trackBbox": [round(float(v), 2) for v in tr["bbox"]],
+                   "misses": tr["misses"], "det_ms": round(meta["det_ms"], 3),
+                   "rows": meta["rows"], "scoreMax": meta["scoreMax"],
+                   "scale": round(meta["scale"], 6),
+                   "magVsFull": round((hd2.DET_SIZE / float(max(cw, ch))) / full_scale, 3),
+                   "verified": 0, "pose_ms": 0.0, "ok": False, "usedBbox": None,
+                   "kpsBbox": None, "cands": []}
+            for i, c in enumerate(hd2.nms(local)):
+                cand = dict(c, bbox=htt_map_local(c["bbox"], x0, y0), rank=i,
+                            window="local#%d" % tr["id"],
+                            localBbox=[round(float(v), 2) for v in c["bbox"]],
+                            clipped=hd2.clip_flags(htt_map_local(c["bbox"], x0, y0),
+                                                   (0, 0, w, h), w, h))
+                if c["score"] < SPAWN_SCORE_THR:
+                    cand["stage"] = "score"
+                    cand["dropReason"] = "score %.4f < %.2f" % (c["score"], SPAWN_SCORE_THR)
+                else:
+                    bad = htt_pregate(cand["bbox"], w, h, self.geom)
+                    if bad:
+                        cand["stage"], cand["dropReason"] = "pregate", bad
+                win["cands"].append({"score": round(float(c["score"]), 4), "rank": i,
+                                     "localBbox": cand["localBbox"], "bbox": cand["bbox"],
+                                     "stage": cand.get("stage"), "dropReason": cand.get("dropReason")})
+            todo = [c for c in win["cands"] if c["stage"] is None]
+            for cand in sorted(todo, key=lambda x: -x["score"])[:RELOCALIZE_CAND_MAX]:
+                if poses + st["poses"] >= POSE_CAP_FRAME:
+                    cand["stage"], cand["dropReason"] = "pose_cap", "全帧 pose 上限触顶"
+                    continue
+                rec = htt_pose_record(self.pose, img, cand["bbox"], self.thr,
+                                      self.track_geom, tr["id"])
+                st["poses"] += 1
+                win["verified"] += 1
+                st["pose_ms"] += rec["pose_ms"]
+                win["pose_ms"] = round(win["pose_ms"] + rec["pose_ms"], 3)
+                if not rec["accepted"]:
+                    cand["stage"], cand["dropReason"] = "gate", rec["dropReason"]
+                    continue
+                nxt = htt_kps_bbox(rec["kps21"], w, h)
+                tr.update({"hits": tr["hits"] + 1, "misses": 0, "kps21": rec["kps21"],
+                           "kpsStrong": rec["kpsStrong"], "kpsScoreMean": rec["kpsScoreMean"],
+                           "kpsMin": rec["kpsMin"], "handedness": rec["handedness"],
+                           "pose_ms": rec["pose_ms"], "dropReason": None, "source": "relocalize",
+                           "detScore": round(float(cand["score"]), 4),
+                           "bbox": [round(float(v), 2) for v in nxt]})
+                htt_vote_push(tr, (rec["handedness"] or {}).get("label"))
+                cand["stage"] = "relocalized"
+                win.update({"ok": True, "usedBbox": cand["bbox"], "kpsBbox": nxt})
+                st["ok"] += 1
+                break
+            st["windows"].append(win)
+        return st
+
+    def _detect_acquire(self, img, poses):
+        """检测采集入口：先局部重定位（misses ≥ 1 的 track），失败/仍缺手才回退全帧检测。
+
+        全帧检测的**触发**口径不变（仍由 frame() 的四档判定决定，本函数每次触发只被调一次）；局部重定位
+        成功且两只手都在时跳过全帧，因此全帧调用次数只会持平或下降，不会上升。
+        """
+        reloc = self._relocalize(img, poses)
+        poses += reloc["poses"]
+        self.counters["relocalizeAttempt"] += reloc["attempt"]
+        self.counters["relocalizeOk"] += reloc["ok"]
+        valid = [t for t in self.tracks if t["hits"] > 0 and t["misses"] < MISS_DETECT]
+        missing = [t for t in self.tracks if t["misses"] >= 1]
+        full_ran = bool(missing) or len(valid) < MAX_TRACKS or not reloc["attempt"]
+        if full_ran:
+            stats, poses, diag = self._full_detect(img, poses)
+            self.counters["fullDetectFrames"] += 1
+        else:
+            stats, diag = htt_empty_stats(), []
+        stats["det_ms"] = round(stats["det_ms"] + reloc["det_ms"], 3)
+        stats["pose_ms"] = round(stats["pose_ms"] + reloc["pose_ms"], 3)
+        stats["relocalize"] = {"attempt": reloc["attempt"], "ok": reloc["ok"],
+                               "poses": reloc["poses"], "det_ms": round(reloc["det_ms"], 3),
+                               "fullDetectRan": full_ran, "windows": reloc["windows"]}
+        return stats, poses, diag
+
     def frame(self, img, tag="frame"):
         """一帧：先按 track 逐个 pose，再按需检测补手；返回 rec（字段与 hand_detect_two.run 同形）。"""
         self.frame_idx += 1
@@ -525,6 +806,7 @@ class HttTracker:
                            "pose_ms": rec["pose_ms"], "dropReason": None,
                            "bbox": [round((1.0 - BBOX_SMOOTH) * o + BBOX_SMOOTH * n, 2)
                                     for o, n in zip(tr["bbox"], nxt)]})
+                htt_vote_push(tr, (rec["handedness"] or {}).get("label"))
             else:
                 tr["misses"] += 1
                 tr["dropReason"] = rec["dropReason"]
@@ -533,6 +815,8 @@ class HttTracker:
                                "kpsStrong": rec["kpsStrong"], "kpsScoreMean": rec["kpsScoreMean"],
                                "kpsBbox": htt_kps_bbox(rec["kps21"], self._w, self._h),
                                "cropRect": rec["cropRect"],
+                               "hn": tr.get("handednessLabel"), "hnRaw": tr.get("handednessRawLabel"),
+                               "hnVote": tr.get("vote"),
                                "dropReason": rec["dropReason"], "pose_ms": rec["pose_ms"]})
         # track 级接受后再去重：本帧两只 track 都过了闸门但框重叠（同一只手）→ 只留面积大的，另一只
         # 立即摘除（misses 直接打满）。历史遗留的重复 track 不会继续占槽位、也不会在 handCount 里出两只。
@@ -573,20 +857,23 @@ class HttTracker:
             why.append("丢失(track %s 连续丢 %d 帧)"
                        % (",".join("#%d" % t["id"] for t in lost), MISS_DETECT))
         detect_ran = bool(why)
-        windows, dstats = [], None
+        windows, dstats, reloc = [], None, {"attempt": 0, "ok": 0, "windows": []}
         if detect_ran:
             self.last_detect = self.frame_idx
             dstats, poses, cand_diag = self._detect_acquire(img, poses)
             det_ms += dstats["det_ms"]
             pose_ms += dstats["pose_ms"]          # 候选验证的 pose 也算进本帧 pose_ms（旧版漏掉）
-            windows.append({"window": "full", "rect": [0, 0, self._w, self._h],
-                            "det_ms": dstats["det_ms"], "rows": dstats["rows"],
-                            "scoreMax": dstats["scoreMax"], "scoreThr": dstats["scoreThr"],
-                            "poses": dstats["verified"], "pregate": dstats["pool"],
-                            "linked": dstats["linked"], "spawned": dstats["spawned"],
-                            "dedupePre": dstats["dedupePre"], "dedupePost": dstats["dedupePost"],
-                            "spawnRejected": dstats["spawnRejected"],
-                            "areaTruncated": dstats["areaTruncated"], "cands": cand_diag})
+            reloc = dstats.get("relocalize") or reloc
+            windows.extend(reloc.get("windows") or [])       # 局部重定位窗口（先记，失败才回退全帧）
+            if reloc.get("fullDetectRan", True):
+                windows.append({"window": "full", "rect": [0, 0, self._w, self._h],
+                                "det_ms": dstats["det_ms"], "rows": dstats["rows"],
+                                "scoreMax": dstats["scoreMax"], "scoreThr": dstats["scoreThr"],
+                                "poses": dstats["verified"], "pregate": dstats["pool"],
+                                "linked": dstats["linked"], "spawned": dstats["spawned"],
+                                "dedupePre": dstats["dedupePre"], "dedupePost": dstats["dedupePost"],
+                                "spawnRejected": dstats["spawnRejected"],
+                                "areaTruncated": dstats["areaTruncated"], "cands": cand_diag})
             if dstats["capDropped"]:
                 self.counters["capHitFrames"] += 1
                 self.counters["capDroppedScores"].extend(dstats["capDropped"])
@@ -623,7 +910,11 @@ class HttTracker:
                                              "kpsMin", "pose_ms", "handedness", "gate", "weak",
                                              "window", "clipped", "trackId", "misses")}
                           for h in hands_full],
-                "windowsPasses": ["full"] if detect_ran else [], "windows_used": used,
+                "windowsPasses": [w["window"] for w in windows], "windows_used": used,
+                "relocalize_attempt": int(reloc.get("attempt") or 0),
+                "relocalize_ok": int(reloc.get("ok") or 0),
+                "fullDetectRan": bool(dstats and (dstats.get("relocalize") or {})
+                                      .get("fullDetectRan", True)),
                 "hitMode": mode, "detectRan": detect_ran, "detectWhy": why,
                 "trackCount": track_count, "validTrackCount": valid_after,
                 "secondTrackMissReason": second_reason,
@@ -646,12 +937,18 @@ class HttTracker:
                                            for t in pruned]}}
 
     def _hand_of(self, tr):
+        """track → 对外手记录：handedness.label 是**票决后**的稳定标签，labelRaw 是当帧原始结论。"""
+        hd = dict(tr.get("handedness") or {})
+        hd["labelRaw"] = tr.get("handednessRawLabel", hd.get("label"))
+        hd["label"] = tr.get("handednessLabel") or hd.get("label")
+        if tr.get("vote"):
+            hd["vote"] = tr["vote"]
         return {"bbox": tr["bbox"], "det_score": tr.get("detScore", tr["kpsScoreMean"]),
                 "kps21": tr["kps21"], "kpsStrong": tr["kpsStrong"],
                 "kpsScoreMean": tr["kpsScoreMean"], "kpsMin": tr.get("kpsMin"),
                 "accepted": True, "window": tr["source"], "clipped": [], "gate": [], "weak": False,
                 "hard": [], "soft": [], "trackId": tr["id"], "misses": tr["misses"],
-                "pose_ms": tr.get("pose_ms", 0.0), "handedness": tr["handedness"]}
+                "pose_ms": tr.get("pose_ms", 0.0), "handedness": hd}
 
 
 def htt_fixture(name, dev=False):
@@ -801,6 +1098,10 @@ def htt_acc_run(det, pose, thr, geom, seq, tag):
     return {"recs": recs, "tracker": tracker, "handCounts": [r["handCount"] for r in recs],
             "trackCounts": [r["trackCount"] for r in recs],
             "detectIdx": [i + 1 for i, r in enumerate(recs) if r["detectRan"]],
+            "detectFrames": sum(1 for r in recs if r["detectRan"]),
+            "fullDetectFrames": sum(1 for r in recs if r.get("fullDetectRan")),
+            "relocalizeAttempt": sum(int(r.get("relocalize_attempt") or 0) for r in recs),
+            "relocalizeOk": sum(int(r.get("relocalize_ok") or 0) for r in recs),
             "poses": [r["posesUsed"] for r in recs],
             "posesMean": round(sum(r["posesUsed"] for r in recs) / float(len(recs)), 3),
             "framesWith2": sum(1 for r in recs if r["handCount"] == 2),
@@ -867,6 +1168,7 @@ def htt_acceptance(det, pose, thr, geom):
                         "occludeLen": ACC_OCC_LEN, "rightTrackIds": right_ids,
                         "rightSurvived": survivor, "prunedRight": pruned_right,
                         "handCounts": occ["handCounts"], "recoverFrames": recover,
+                        "detectFrames": len(occ["detectIdx"]),
                         "recoverLimit": ACC_OCC_RECOVER, "pruned": occ["pruned"],
                         "framesTrackCount": occ["framesTrackCount"],
                         "secondMissReasons": occ["secondMissReasons"]},
@@ -943,6 +1245,359 @@ def htt_nested_dup_run(real_det, pose, thr, geom, base):
             "unitIouPair": {"kept": len(kept_iou)},
             "unitTwoRealHands": {"kept": len(kept_two), "expect": 2},
             "frames": [htt_track_view(r) for r in recs]}
+
+
+def htt_with_relocalize(flag, fn):
+    """在指定局部重定位口径下跑 fn()：False = 改动前（只跑全帧检测），用来做 detect_frames 的 A/B。"""
+    global RELOCALIZE
+    saved = RELOCALIZE
+    try:
+        RELOCALIZE = bool(flag)
+        return fn()
+    finally:
+        RELOCALIZE = saved
+
+
+def htt_hn_seq(det, pose, thr, geom, base, fn, frames=HN_SEQ_FRAMES, tag="hnSeq", warm=0):
+    """手性离线序列：真检测器 + 分数改写 pose；返回逐帧对外标签/原始标签/判据 5 点分数。
+
+    warm = 先喂几帧不压分的抖动帧把 track 与票窗跑定：J_blur 合成图前两帧的原始几何本来就会翻一次
+    （见 steadyPerTrackLabels，与分数门槛无关），不预热的话「不许翻转」这条会算到夹具自身的入场抖动上。
+    预热帧不计入统计，只记 warmLabels 供核对。
+    """
+    damp = HttFrameScoredPose(pose, fn)
+    tracker = HttTracker(det, damp, thr, geom)
+    damp.begin(-1)
+    tracker.frame(base, tag + "Boot")
+    warm_recs = []
+    for i in range(int(warm)):
+        warm_recs.append(tracker.frame(htt_seq_frame(base, 90 + i), "%sWarm#%d" % (tag, i + 1)))
+    recs = []
+    for i in range(frames):
+        damp.begin(i)
+        recs.append(tracker.frame(htt_seq_frame(base, i), "%s#%d" % (tag, i + 1)))
+    damp.begin(-1)
+    rows = htt_seq_labels(recs)
+    labels = [h["label"] for r in rows for h in r["hands"]]
+    raw = [h["raw"] for r in rows for h in r["hands"]]
+    per_track = {}
+    for r in rows:
+        for h in r["hands"]:
+            per_track.setdefault(h["trackId"], []).append(h["label"])
+    return {"frames": len(rows), "rows": rows,
+            "handCounts": [r["handCount"] for r in rows],
+            "warmFrames": int(warm),
+            "warmLabels": {str(h["trackId"]): h["label"] for r in htt_seq_labels(warm_recs)
+                           for h in r["hands"]},
+            "unknownLabels": sum(1 for lab in labels if lab == "unknown"),
+            "unknownRaw": sum(1 for lab in raw if lab == "unknown"),
+            "oldGateUnknown": sum(1 for r in rows for h in r["hands"] if h["minCast"] < 0.30),
+            "perTrackLabels": {str(k): v for k, v in per_track.items()},
+            "flips": {str(k): sorted(set(v)) for k, v in per_track.items() if len(set(v)) > 1},
+            "unknownFramesExceptFirst": [r["i"] for r in rows[1:]
+                                          if any(h["label"] == "unknown" for h in r["hands"])],
+            "unknownFrames": [r["i"] for r in rows
+                              if any(h["label"] == "unknown" for h in r["hands"])],
+            "detectFrames": sum(1 for r in recs if r["detectRan"])}
+
+
+def htt_hn_stability_case(det, pose, thr, geom, base):
+    """A1：30 帧抖动序列，部分帧判据 5 点分数压到 0.15~0.28（慢速移动的分数波动）→ 输出标签零 unknown。
+
+    被压分的帧仍要过 21 点闸门（只压 5 点分数、坐标不动），所以「unknown 消失」只能来自门槛口径 +
+    时序票决，不是靠丢帧躲过去的；oldGateUnknown 记录旧口径（5 点最小值 <0.30）本来会判 unknown 的手数。
+    """
+    lo, hi = 0.15, 0.28
+
+    def fn(i, point):
+        if i % 3 != 0:                     # 每 3 帧压 1 帧 → 30 帧里 10 帧
+            return None
+        return round(lo + (hi - lo) * ((i // 3) % 5) / 4.0, 4)
+
+    run = htt_hn_seq(det, pose, thr, geom, base, fn, tag="hnStable", warm=HN_WARM)
+    steady = htt_hn_seq(det, pose, thr, geom, base, lambda i, p: None, HN_SEQ_FRAMES,
+                        tag="hnSteady", warm=HN_WARM)
+    tracks_ok = all(len(set(v)) == 1 for v in run["perTrackLabels"].values())
+    dirs = sorted({v[0] for v in run["perTrackLabels"].values()})
+    steady_dirs = sorted({v[0] for v in steady["perTrackLabels"].values()})
+    return {"frames": run["frames"], "warmFrames": run["warmFrames"],
+            "perturbedFrames": [i for i in range(HN_SEQ_FRAMES) if i % 3 == 0],
+            "perturbRange": [lo, hi], "handCounts": run["handCounts"],
+            "unknownLabels": run["unknownLabels"], "unknownRaw": run["unknownRaw"],
+            "oldGateUnknown": run["oldGateUnknown"], "castHands": len(
+                [1 for r in run["rows"] for _ in r["hands"]]),
+            "unknownFrames": run["unknownFrames"],
+            "perTrackLabels": run["perTrackLabels"], "flips": run["flips"],
+            "steadyPerTrackLabels": steady["perTrackLabels"], "dirs": dirs,
+            "steadyDirs": steady_dirs, "warmLabels": run["warmLabels"],
+            "rows": run["rows"],
+            "pass": (run["unknownFramesExceptFirst"] == [] and not run["flips"] and tracks_ok
+                     and run["unknownLabels"] <= 1 and len(dirs) >= 1
+                     and dirs == steady_dirs and run["oldGateUnknown"] > 0)}
+
+
+def htt_hn_unknown_case(det, pose, thr, geom, base, start=10):
+    """A2 反向用例：连续 7 帧把判据 5 点分数压到 0.10 以下 → 必须对外 unknown（门槛没被废掉）。"""
+    def fn(i, point):
+        return 0.09 if start <= i < start + HN_LOW_STREAK else None
+
+    run = htt_hn_seq(det, pose, thr, geom, base, fn, tag="hnLow", warm=HN_WARM)
+    rows = run["rows"]
+    streak = rows[start:start + HN_LOW_STREAK]
+    last = streak[-1] if streak else {"hands": [], "i": None}
+    streak_labels = [[h["label"] for h in r["hands"]] for r in streak]
+    end_unknown = [h["label"] for h in last["hands"]]
+    return {"streakFrames": [r["i"] for r in streak], "streakLabels": streak_labels,
+            "streakRaw": [[h["raw"] for h in r["hands"]] for r in streak],
+            "streakCastMean": [[h["castMean"] for h in r["hands"]] for r in streak],
+            "endLabels": end_unknown,
+            "unknownLabelsTotal": run["unknownLabels"],
+            "handCounts": run["handCounts"],
+            "pass": (bool(end_unknown) and all(lab == "unknown" for lab in end_unknown)
+                     and any(lab == "unknown" for row in streak_labels for lab in row))}
+
+
+def htt_hn_single_frame_case(det, pose, thr, geom, base):
+    """A3：夹具单帧 → 标签与修改前一致（旧口径门槛在夹具上本来不触发，所以必须逐字段相同）。"""
+    tracker = HttTracker(det, pose, thr, geom)
+    rec = tracker.frame(base, "hnSingleFrame")
+    rows = []
+    for h in rec["handsFull"]:
+        cast = [round(float(h["kps21"][i][2]), 4) for i in hn.CAST_POINTS]
+        geo = hn.hn_geometry(h["kps21"])
+        gated = hn.hn_compute_handedness(h["kps21"])
+        rows.append({"label": h["handedness"]["label"], "labelRaw": h["handedness"].get("labelRaw"),
+                     "geometry": geo["label"], "gated": gated["label"],
+                     "gatedReason": gated.get("reason"), "castScores": cast,
+                     "castMean": round(sum(cast) / len(cast), 4), "minCast": round(min(cast), 4),
+                     "oldGateWouldDrop": min(cast) < 0.30,
+                     "confidence": h["handedness"].get("confidence")})
+    return {"handCount": rec["handCount"], "rows": rows, "castParams": hn.hn_cast_params(),
+            "pass": (bool(rows) and all(r["label"] == r["geometry"] == r["gated"]
+                                        and r["labelRaw"] == r["label"]
+                                        and r["label"] in ("left", "right")
+                                        and not r["oldGateWouldDrop"] for r in rows))}
+
+
+def htt_reloc_map_check(det, img, max_pairs=2):
+    """B4 映射核验：局部区域检测的框映射回原图后，与同一只手的全帧检测框比中心距/边缘差。
+
+    漏加裁剪偏移时中心距会等于偏移量（几十~几百 px）；正确实现只剩两次检测输入的量化差（几个 px）。
+    magVsFull = 同一只手在检测器输入里被放大的倍数（局部 crop 按 320 等比例缩放 vs 全帧按 320 等比例
+    缩放）；夹具上的手几乎满画面高，2.5 倍局部窗必然被画面边界裁掉，所以再给一个画面内部小框的
+    几何倍数 designMag（证明设计系数本身 ≥2 倍）。
+    """
+    h, w = img.shape[:2]
+    full_scale = hd2.DET_SIZE / float(max(w, h))
+    full = sorted([c for c in hd2.nms(det.detect(img, "fullMap")[0])
+                   if c["score"] >= hd2.DET_SCORE_THR], key=lambda c: -hd2.box_area(c["bbox"]))
+    rows = []
+    for c in full[:max_pairs]:
+        rect = htt_relocalize_window(c["bbox"], w, h)
+        x0, y0 = rect[0], rect[1]
+        cw, ch = rect[2] - rect[0], rect[3] - rect[1]
+        local, meta = det.detect(img[y0:rect[3], x0:rect[2]], "localMap")
+        best = None
+        for lc in hd2.nms(local):
+            err = htt_map_err(lc["bbox"], x0, y0, c["bbox"])
+            if best is None or err["centerPx"] < best["centerPx"]:
+                best = dict(err, localScore=round(float(lc["score"]), 4),
+                            localBbox=[round(float(v), 2) for v in lc["bbox"]])
+        rows.append({"fullBbox": [round(float(v), 2) for v in c["bbox"]],
+                     "fullScore": round(float(c["score"]), 4), "rect": rect,
+                     "offset": [x0, y0], "cropSize": [cw, ch],
+                     "clippedAtFrame": bool(rect[0] <= 0 or rect[1] <= 0
+                                            or rect[2] >= w or rect[3] >= h),
+                     "magVsFull": round((hd2.DET_SIZE / float(max(cw, ch))) / full_scale, 3),
+                     "localRows": meta["rows"], "mapErr": best})
+    design = [round(0.30 * w, 1), round(0.30 * h, 1),
+              round(0.30 * w + 0.18 * w, 1), round(0.30 * h + 0.18 * h, 1)]
+    drect = htt_relocalize_window(design, w, h)
+    design_mag = round((hd2.DET_SIZE / float(max(drect[2] - drect[0], drect[3] - drect[1])))
+                       / full_scale, 3)
+    errs = [r["mapErr"] for r in rows if r["mapErr"]]
+    return {"rows": rows, "designBbox": design, "designRect": drect, "designMag": design_mag,
+            "offsetMagnitudePx": max([max(abs(v) for v in r["offset"]) for r in rows] or [0]),
+            "maxCenterPx": max([e["centerPx"] for e in errs] or [0.0]),
+            "maxEdgePx": max([e["edgePx"] for e in errs] or [0.0]),
+            "maxMagVsFull": max([r["magVsFull"] for r in rows] or [0.0]),
+            "note": ("夹具的手几乎满画面高，2.5 倍局部窗被画面边界裁掉 → 实测放大倍数 <2.5；"
+                     "designMag 是画面内部同样比例小框的几何倍数"),
+            "pass": (bool(errs) and all(e["centerPx"] <= 8.0 for e in errs)
+                     and all(r["magVsFull"] >= 1.7 for r in rows) and design_mag >= 2.0)}
+
+
+def htt_pan_inside(truth_boxes, imgs):
+    """每帧真值框是否完整落在画面内（单框/双框都支持）——合成序列的诚实性标记。"""
+    out = []
+    for tb, img in zip(truth_boxes, imgs):
+        h, w = img.shape[:2]
+        frames = tb if isinstance(tb[0], (list, tuple)) else [tb]
+        out.append(all(0 <= b[0] and b[2] <= w - 1 and 0 <= b[1] and b[3] <= h - 1 for b in frames))
+    return out
+
+
+def htt_pan_run(det, pose, thr, geom, frames_imgs, tags, truth_boxes):
+    """跑一条平移序列，返回手数/pose/检测/重定位统计（frames_imgs 与 tags、truth_boxes 一一对应）。"""
+    tracker = HttTracker(det, pose, thr, geom)
+    recs = [tracker.frame(img, tag) for img, tag in zip(frames_imgs, tags)]
+    inside = htt_pan_inside(truth_boxes, frames_imgs)
+    return {"frames": len(recs), "handCounts": [r["handCount"] for r in recs],
+            "framesWith1": sum(1 for r in recs if r["handCount"] == 1),
+            "framesWith2": sum(1 for r in recs if r["handCount"] == 2),
+            "posesMean": round(sum(r["posesUsed"] for r in recs) / float(max(1, len(recs))), 3),
+            "detectFrames": sum(1 for r in recs if r["detectRan"]),
+            "fullDetectFrames": sum(1 for r in recs if r.get("fullDetectRan")),
+            "relocalizeAttempt": sum(int(r.get("relocalize_attempt") or 0) for r in recs),
+            "relocalizeOk": sum(int(r.get("relocalize_ok") or 0) for r in recs),
+            "truthInsideFrames": sum(1 for v in inside if v),
+            "medianTotalMs": htt_median([r["total_ms"] for r in recs]),
+            "secondMissReasons": dict(sorted(tracker.counters["secondMissReasons"].items())),
+            "recs": recs}
+
+
+def htt_pan_single_frames(det, base, step=PAN_STEP_SINGLE, frames=PAN_FRAMES_SINGLE):
+    """单手快速平移帧组：每帧平移 step px（三角波折返，手始终留在画面内）。"""
+    h, w = base.shape[:2]
+    boxes = sorted([c["bbox"] for c in hd2.nms(det.detect(base, "panProbe")[0])
+                    if c["score"] >= hd2.DET_SCORE_THR], key=lambda b: -hd2.box_area(b))
+    box = boxes[0] if boxes else [0.30 * w, 0.15 * h, 0.70 * w, 0.85 * h]
+    margin_l, margin_r = box[0] - 2.0, (w - 1.0) - box[2] - 2.0
+    sign = 1 if margin_r >= margin_l else -1
+    amp = int(min(step * PAN_LEG, max(float(step), margin_r if sign > 0 else margin_l)))
+    offs = htt_pan_offsets(frames, step, amp)
+    imgs, tags, truth = [], [], []
+    for i, o in enumerate(offs):
+        dx = sign * o
+        imgs.append(htt_pan_shift(base, dx, 0))
+        tags.append("panSingle#%d(dx=%+d)" % (i + 1, dx))
+        truth.append([box[0] + dx, box[1], box[2] + dx, box[3]])
+    return {"imgs": imgs, "tags": tags, "truth": truth, "baseBox": [round(float(v), 2) for v in box],
+            "step": step, "amp": amp, "sign": sign, "margins": [round(margin_l, 2),
+                                                                round(margin_r, 2)]}
+
+
+def htt_pan_two_frames(det, base, truth_path, step=PAN_STEP_TWO, frames=PAN_FRAMES_TWO):
+    """双手反向平移帧组：两只手各自裁片在无手中性底上按 ±step 三角波重贴（每帧各移 step px）。"""
+    with open(truth_path, "r", encoding="utf-8") as fh:
+        truth = json.load(fh)
+    rects = {t["side"]: [int(round(float(v))) for v in t["pasteRect"]] for t in truth["truths"]}
+    boxes = {t["side"]: [float(v) for v in t["bbox"]] for t in truth["truths"]}
+    blank = htt_blank_hand(htt_blank_hand(base, "left"), "right")
+    tiles = {s: np.array(base[r[1]:r[3], r[0]:r[2]], copy=True) for s, r in rects.items()}
+    h, w = base.shape[:2]
+    amp = int(min(step * PAN_LEG, w - 1 - rects["left"][2], rects["right"][0]))
+    offs = htt_pan_offsets(frames, step, amp)
+    imgs, tags, truth_boxes = [], [], []
+    for i, o in enumerate(offs):
+        canvas = np.array(blank, copy=True)
+        hd2.paste(canvas, tiles["left"], int(rects["left"][0] + o), rects["left"][1], feather=8)
+        hd2.paste(canvas, tiles["right"], int(rects["right"][0] - o), rects["right"][1], feather=8)
+        imgs.append(canvas)
+        tags.append("panTwo#%d(left+%d,right-%d)" % (i + 1, o, o))
+        truth_boxes.append([[boxes["left"][0] + o, boxes["left"][1], boxes["left"][2] + o,
+                             boxes["left"][3]],
+                            [boxes["right"][0] - o, boxes["right"][1], boxes["right"][2] - o,
+                             boxes["right"][3]]])
+    return {"imgs": imgs, "tags": tags, "truth": truth_boxes, "step": step, "amp": amp,
+            "truthBboxes": {k: [round(v, 2) for v in b] for k, b in boxes.items()}}
+
+
+def htt_pan_ab(det, pose, thr, geom, frames_imgs, tags, truth_boxes):
+    """同一平移序列跑两遍：RELOCALIZE=False（改动前）/ True（现行），返回 before/after 的手数与检测口径。"""
+    before = htt_with_relocalize(False, lambda: htt_pan_run(det, pose, thr, geom, frames_imgs,
+                                                            tags, truth_boxes))
+    after = htt_with_relocalize(True, lambda: htt_pan_run(det, pose, thr, geom, frames_imgs,
+                                                          tags, truth_boxes))
+    keep = ("frames", "framesWith1", "framesWith2", "posesMean", "detectFrames",
+            "fullDetectFrames", "relocalizeAttempt", "relocalizeOk", "truthInsideFrames",
+            "medianTotalMs")
+    return {"before": {k: before[k] for k in keep}, "after": {k: after[k] for k in keep},
+            "detectFramesDelta": after["detectFrames"] - before["detectFrames"],
+            "afterDetail": {"handCounts": after["handCounts"],
+                            "secondMissReasons": after["secondMissReasons"]},
+            "beforeRecs": before["recs"], "afterRecs": after["recs"]}
+
+
+class HttFailTrackPose:
+    """白盒注入：指定帧里前 fail_calls 次 pose 调用（= frame() 里各 track 自己的裁剪 pose）返回退化关键点。
+
+    模拟真机「快速移动时 track 框已经套不住手」这一步：track pose 失败 → misses 累积 → 触发检测；之后
+    检测候选验证 / 局部重定位的 pose 走真引擎，所以「能不能重新接住手」仍由真检测器 + 真 pose 决定。
+    """
+
+    def __init__(self, real, fail_frames, fail_calls=2):
+        self.real, self.fail_frames = real, set(int(i) for i in fail_frames)
+        self.fail_calls, self.idx, self.calls = int(fail_calls), -1, 0
+
+    def begin(self, idx):
+        self.idx, self.calls = int(idx), 0
+
+    def infer(self, crop):
+        self.calls += 1
+        if self.idx in self.fail_frames and self.calls <= self.fail_calls:
+            return np.zeros((21, 3), dtype="float32")
+        return self.real.infer(crop)
+
+
+def htt_relocalize_case(det, pose, thr, geom, base, truth_path):
+    """B4 端到端：track 框到第 3~5 帧套不住手（pose 注入失败）→ 第 5 帧局部重定位把两只手都接住。
+
+    帧表全部是同一张双手图（手位置不变，所以「接住」这件事只跟检测路径有关）：第 3/4/5 帧（1-based）
+    两个 track 的自身 pose 都失败（misses 1→2→3）。第 5 帧 misses 达标触发检测：局部重定位用真检测器在
+    每个 track 的 2.5 倍局部区域找手，真 pose 验证通过 → 就地重锚，本帧不回退全帧检测。
+    同一序列也跑一遍 RELOCALIZE=False（改动前口径）做对照：那边只能靠全帧检测接住手。
+    """
+    with open(truth_path, "r", encoding="utf-8") as fh:
+        truth = json.load(fh)
+    rects = {t["side"]: [int(round(float(v))) for v in t["pasteRect"]] for t in truth["truths"]}
+    blank = htt_blank_hand(htt_blank_hand(base, "left"), "right")
+    canvas = np.array(blank, copy=True)
+    for side, rect in rects.items():
+        hd2.paste(canvas, np.array(base[rect[1]:rect[3], rect[0]:rect[2]], copy=True),
+                  int(rect[0]), rect[1], feather=8)
+    fail_frames = (2, 3, 4)                     # 0-based：第 3/4/5 帧
+
+    def run(relocalize):
+        wrap = HttFailTrackPose(pose, fail_frames)
+        tracker = HttTracker(det, wrap, thr, geom)
+        rows = []
+
+        def go():
+            for i in range(6):
+                wrap.begin(i)
+                rec = tracker.frame(canvas, "reloc#%d" % (i + 1))
+                rows.append({"i": i + 1, "handCount": rec["handCount"],
+                             "detectRan": rec["detectRan"],
+                             "fullDetectRan": rec.get("fullDetectRan"),
+                             "relocAttempt": rec.get("relocalize_attempt"),
+                             "relocOk": rec.get("relocalize_ok"),
+                             "windows": [[w["window"], w.get("ok"), w.get("magVsFull")]
+                                         for w in rec["diagnostics"]["windows"]],
+                             "tracks": [[t.get("id"), t.get("misses")]
+                                        for t in rec["diagnostics"]["tracks"]]})
+            return rows
+
+        htt_with_relocalize(relocalize, go)
+        return {"frames": rows,
+                "detectFrames": sum(1 for r in rows if r["detectRan"]),
+                "fullDetectFrames": sum(1 for r in rows if r["fullDetectRan"]),
+                "relocalizeAttempt": sum(int(r["relocAttempt"] or 0) for r in rows),
+                "relocalizeOk": sum(int(r["relocOk"] or 0) for r in rows),
+                "handCounts": [r["handCount"] for r in rows]}
+
+    after, before = run(True), run(False)
+    return {"failFrames": [i + 1 for i in fail_frames], "after": after, "before": before,
+            "frames": after["frames"],
+            "handCounts": after["handCounts"],
+            "detectFrames": after["detectFrames"], "fullDetectFrames": after["fullDetectFrames"],
+            "relocalizeAttempt": after["relocalizeAttempt"],
+            "relocalizeOk": after["relocalizeOk"],
+            "pass": (after["relocalizeOk"] > 0
+                     and after["handCounts"][-1] == 2
+                     and all(n == 2 for n in after["handCounts"][4:])
+                     and after["fullDetectFrames"] < before["fullDetectFrames"]
+                     and after["detectFrames"] <= before["detectFrames"])}
 
 
 def htt_camera_smoke(recs):
@@ -1037,6 +1692,42 @@ def main():
         acc = res["acceptance"]["cases"]
         res["frames_track_count"] = res["acceptance"]["framesTrackCount"]
         res["second_track_miss_reasons"] = res["acceptance"]["secondMissReasons"]
+
+        # —— 本轮修复的离线验收（A 手性票决 / B 局部重定位）——
+        truth_path = os.path.join(ROOT, ".dev", EDGES_TRUTH_NAME)
+        res["hnStability"] = htt_hn_stability_case(det, pose, thr, geom, two)
+        res["hnUnknown"] = htt_hn_unknown_case(det, pose, thr, geom, two)
+        res["hnSingle"] = htt_hn_single_frame_case(det, pose, thr, geom, single)
+        res["relocMap"] = htt_reloc_map_check(det, base)
+        res["relocCase"] = htt_relocalize_case(det, pose, thr, geom, base, truth_path)
+        pan_single = htt_pan_single_frames(det, single)
+        pan_two = htt_pan_two_frames(det, base, truth_path)
+        res["panSingle"] = htt_pan_ab(det, pose, thr, geom, pan_single["imgs"],
+                                      pan_single["tags"], pan_single["truth"])
+        res["panSingle"].update({"step": pan_single["step"], "amp": pan_single["amp"],
+                                 "baseBox": pan_single["baseBox"], "sign": pan_single["sign"],
+                                 "margins": pan_single["margins"]})
+        res["panTwo"] = htt_pan_ab(det, pose, thr, geom, pan_two["imgs"],
+                                   pan_two["tags"], pan_two["truth"])
+        res["panTwo"].update({"step": pan_two["step"], "amp": pan_two["amp"],
+                              "truthBboxes": pan_two["truthBboxes"]})
+        before = htt_with_relocalize(False, lambda: htt_acc_run(
+            det, pose, thr, geom, [single] * ACC_SINGLE_30, "accSingle30Before"))
+        after = htt_acc_run(det, pose, thr, geom, [single] * ACC_SINGLE_30, "accSingle30After")
+        res["detectRateAB"] = {
+            "single30": {"before": before["detectFrames"], "after": after["detectFrames"]},
+            "single50": {"before": None, "after": acc["single50Detect"]["detectFrames"]},
+            "two30": {"before": None, "after": acc["two30"]["detectFrames"]},
+            "lateSecondHand": {"before": None, "after": acc["lateSecondHand"]["detectFrames"]},
+            "occlusion5f": {"before": None, "after": acc["occlusion5f"]["detectFrames"]},
+            "panSingle": {"before": res["panSingle"]["before"]["detectFrames"],
+                          "after": res["panSingle"]["after"]["detectFrames"]},
+            "panTwo": {"before": res["panTwo"]["before"]["detectFrames"],
+                       "after": res["panTwo"]["after"]["detectFrames"]},
+            "fullDetectFramesPanSingle": {"before": res["panSingle"]["before"]["fullDetectFrames"],
+                                          "after": res["panSingle"]["after"]["fullDetectFrames"]}}
+        res["detectRateAB"]["single30"]["fullDetectBefore"] = before["fullDetectFrames"]
+        res["detectRateAB"]["single30"]["fullDetectAfter"] = after["fullDetectFrames"]
         caps = t_seq.counters["capDroppedScores"] + t_two.counters["capDroppedScores"]
         cap_frames = (t_seq.counters["capHitFrames"] + t_two.counters["capHitFrames"]
                       + t_single.counters["capHitFrames"])
@@ -1064,6 +1755,17 @@ def main():
             "acc_late_second_hand": acc["lateSecondHand"]["ok"],
             "acc_occlusion_no_prune": acc["occlusion5f"]["ok"],
             "acc_single50_detectFrames": acc["single50Detect"]["ok"],
+            "hn_stability_no_unknown": res["hnStability"]["pass"],
+            "hn_unknown_after_low_streak": res["hnUnknown"]["pass"],
+            "hn_single_frame_unchanged": res["hnSingle"]["pass"],
+            "reloc_map_err": res["relocMap"]["pass"],
+            "reloc_end2end": res["relocCase"]["pass"],
+            "pan_single_60f_min55": res["panSingle"]["after"]["framesWith1"] >= PAN_MIN_SINGLE,
+            "pan_two_40f_min50": res["panTwo"]["after"]["framesWith2"] >= PAN_MIN_ONE,
+            "pan_full_detect_not_up": (
+                res["panSingle"]["after"]["detectFrames"] <= res["panSingle"]["before"]["detectFrames"]
+                and res["panTwo"]["after"]["detectFrames"] <= res["panTwo"]["before"]["detectFrames"]
+                and after["detectFrames"] <= before["detectFrames"]),
             "nestedDup_onlyOneHand": (res["nestedDup"]["onlyOne"]
                                       and res["nestedDup"]["spawn"]["ok"] == 1
                                       and len(res["nestedDup"]["unitReportedBoxes"]["kept"]) == 1
@@ -1105,6 +1807,25 @@ def main():
                           for k, v in (res.get("acceptance") or {}).get("cases", {}).items()},
            "frames_track_count": res.get("frames_track_count"),
            "second_track_miss_reasons": res.get("second_track_miss_reasons"),
+           "hn": {"stability": {k: (res.get("hnStability") or {}).get(k) for k in
+                                ("frames", "unknownLabels", "unknownRaw", "oldGateUnknown",
+                                 "flips", "unknownFrames", "dirs", "pass")},
+                  "unknownCase": {k: (res.get("hnUnknown") or {}).get(k) for k in
+                                  ("streakFrames", "endLabels", "streakLabels", "pass")},
+                  "single": {k: (res.get("hnSingle") or {}).get(k) for k in
+                             ("handCount", "rows", "pass")}},
+           "reloc": {"map": {k: (res.get("relocMap") or {}).get(k) for k in
+                             ("maxCenterPx", "maxEdgePx", "maxMagVsFull", "designMag",
+                              "offsetMagnitudePx", "pass")},
+                     "case": {k: (res.get("relocCase") or {}).get(k) for k in
+                              ("failFrames", "detectFrames", "fullDetectFrames",
+                               "relocalizeAttempt", "relocalizeOk", "handCounts", "pass")},
+                     "caseBefore": {k: (res.get("relocCase") or {}).get("before", {}).get(k)
+                                    for k in ("detectFrames", "fullDetectFrames",
+                                              "relocalizeAttempt", "handCounts")},
+                     "panSingle": res.get("panSingle", {}).get("after"),
+                     "panTwo": res.get("panTwo", {}).get("after"),
+                     "detectRateAB": res.get("detectRateAB")},
            "poseCap": res.get("poseCap"), "cameraSmoke": res.get("cameraSmoke"),
            "report": os.path.relpath(REPORT, ROOT).replace("\\", "/")}
     out["single"]["frames"] = [(f["i"], f["handCount"], f["kpsStrong"]) for f in res["single"]["frames"]]

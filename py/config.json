@@ -4,5 +4,8 @@
   "min_area_ratio": 0.005,
   "max_area_ratio": 0.6,
   "min_tip_spread": 0.25,
-  "weak_min_score": 0.3
+  "weak_min_score": 0.3,
+  "handedness_cast_mean_min": 0.2,
+  "handedness_cast_point_min": 0.12,
+  "handedness_cast_point_count_min": 4
 }
