@@ -22,7 +22,6 @@ INPUT_SIZE = 256
 SPLIT = 2.0
 # 官方 bbox_xyxy2cs / top_down 约定：检测框按原样使用（外扩 1.0 = 不额外放大）。
 BBOX_EXPAND = 1.0
-FLIP_TTA_DEFAULT = True
 
 # hand5 21 点：0 腕；拇指 1-4(CMC/MCP/IP/TIP)；食指 5-8(MCP/PIP/DIP/TIP) …
 MCP = {"index": 5, "middle": 9, "ring": 13, "pinky": 17}
@@ -92,58 +91,6 @@ def letterbox(img_rgb):
                     "resize": "PIL.BILINEAR"}
 
 
-def flip_tta_enabled(config_path=None):
-    """读 py/config.json 的 flip_tta（缺省 True，与官方 hand5 config 的 flip_test=True 对齐）。"""
-    target = config_path or os.path.join(ROOT, "py", "config.json")
-    try:
-        with open(target, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-        if isinstance(raw, dict) and "flip_tta" in raw:
-            return bool(raw["flip_tta"])
-    except (OSError, ValueError, TypeError):
-        pass
-    return FLIP_TTA_DEFAULT
-
-
-def flip_map(kps, width):
-    """水平翻转图上的 kps 映射回原坐标系：连续坐标 x -> width - x（y、分数不变）。"""
-    import numpy as np
-
-    arr = np.array(kps, dtype=np.float32, copy=True)
-    arr[:, 0] = float(width) - arr[:, 0]
-    return arr
-
-
-def flip_merge(kps, kps_flip, width):
-    """官方 flip_test 口径：翻转结果映射回原坐标系后坐标取平均、分数取 min。"""
-    import numpy as np
-
-    base = np.array(kps, dtype=np.float32, copy=True)
-    back = flip_map(kps_flip, width)
-    n = min(len(base), len(back))
-    out = np.empty((n, 3), dtype=np.float32)
-    out[:, 0] = (base[:n, 0] + back[:n, 0]) / 2.0
-    out[:, 1] = (base[:n, 1] + back[:n, 1]) / 2.0
-    out[:, 2] = np.minimum(base[:n, 2], back[:n, 2])
-    return out
-
-
-def detect_with_flip(img_rgb, infer, enabled=True):
-    """同一输入推理两次（原图 + 水平翻转）再按官方口径合并，返回 (n, 3) 的 numpy kps。
-
-    img_rgb 为 HxWx3 RGB 数组；infer(rgb) 必须返回**该图自身像素坐标系**下的 (n, 3) kps。
-    enabled=False 退化成单次推理，行为与只有原图时逐字节相同。
-    """
-    import numpy as np
-
-    base = infer(img_rgb)
-    if not enabled:
-        return np.array(base, dtype=np.float32, copy=True)
-    width = int(np.asarray(img_rgb).shape[1])
-    flipped = infer(np.ascontiguousarray(np.asarray(img_rgb)[:, ::-1]))
-    return flip_merge(base, flipped, width)
-
-
 def _decode_kps(outs, tf):
     """SimCC 解码到「输入画布对应原图像素」：argmax / SPLIT，分数取 min(max_x, max_y)。"""
     import numpy as np
@@ -168,8 +115,8 @@ def _decode_kps(outs, tf):
     return kps
 
 
-def run_onnx(img_rgb, model_path, flip=None):
-    """整帧推理；flip=None 时按 config.json 的 flip_tta（缺省 true）做水平翻转 TTA。"""
+def run_onnx(img_rgb, model_path):
+    """整帧推理（单次前向，无翻转 TTA）。"""
     import numpy as np
     import onnxruntime as ort
 
@@ -198,12 +145,11 @@ def run_onnx(img_rgb, model_path, flip=None):
         meta["outputs"] = [list(np.asarray(o).shape) for o in outs]
         return _decode_kps(outs, tf)
 
-    tta = flip_tta_enabled() if flip is None else bool(flip)
-    merged = detect_with_flip(img_rgb, infer, tta)
+    merged = infer(img_rgb)
     kps = [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 4)] for p in merged]
     meta.update({"source": "onnx", "onnx": os.path.basename(model_path),
                  "inputType": inp.type, "inputName": inp.name,
-                 "providers": sess.get_providers(), "flipTTA": tta})
+                 "providers": sess.get_providers()})
     return kps, meta
 
 
@@ -277,8 +223,8 @@ def compute_metrics(kps):
 # 低置信（kpsScoreMean < GATE_WEAK_GEO_SCORE）时才参与否决，高置信手一律不看这两项。
 # 设计依据：这套几何闸门原本用于「整帧喂 Top-Down 模型时事后识别幻觉手」；双手栈里 pose 只跑在检测器
 # 给的框或 track 的框上，幻觉手来源消失，故比值不能再当硬门槛。
-GATE_MIN_SCORE_DEFAULT = 0.5      # 框级置信度 = 21 点峰值均值（本模型无 bbox head）
-GATE_KPS_MIN_DEFAULT = 0.35       # 单点最低峰值
+GATE_MIN_SCORE_DEFAULT = 0.485    # 框级置信度 = 21 点峰值均值（本模型无 bbox head），与 config.detect_min_score 对齐
+GATE_KPS_MIN_DEFAULT = 0.3        # 单点最低峰值，与 config.kps_min_score 对齐
 GATE_STRONG = 0.3
 GATE_KPS_MEAN_MIN = 0.30         # 硬条件：21 点峰值均值（同 hand_detect_two.GATE_KPS_MEAN）
 # 硬条件：21 点必须落在画面内，边上留 5% 画面尺寸的越界容差（贴边/半只手出画是真实现象，
@@ -498,7 +444,7 @@ def main():
     img_path = sys.argv[1] if len(sys.argv) > 1 else IMG_DEFAULT
     result = {"ok": False, "model": None, "providers": [], "hands": 0, "ms": 0,
               "keypoints": None, "download": {}, "image": img_path, "error": None,
-              "scores": None, "gate": [], "thresholds": None, "flipTTA": None, "weak": None}
+              "scores": None, "gate": [], "thresholds": None, "weak": None}
     try:
         import numpy as np
         from PIL import Image
@@ -525,7 +471,6 @@ def main():
             kps, meta = run_onnx(img, result["download"]["onnx"])
         result["model"] = meta.get("onnx") or meta.get("source")
         result["run"] = meta
-        result["flipTTA"] = meta.get("flipTTA")
         if meta.get("providers"):
             result["providers"] = meta["providers"]
 
