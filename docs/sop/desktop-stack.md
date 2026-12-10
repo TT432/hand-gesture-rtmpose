@@ -109,6 +109,7 @@ TTA 降级策略（`app.app_tta_guard`）：前 `REALTIME_TTA_WARMUP = 8` 帧含
 - **引擎策略（修正前一版错误结论）**：动态 batch 引擎 `py/engines/end2end_fp16_dyn.engine` 在统一口径下 B=1 **1.41 ms** / B=2 **1.54 ms** / B=4 **1.84 ms**；静态 `end2end_fp16.engine` 串行跑 1/2/4 次为 1.26 / 2.48 / 4.93 ms。结论：**单手用静态 batch=1；双手或含 flip-TTA（2～4 路）改用动态 batch-4，快 2.68×**。
 - **前一版「动态 batch 更慢」为何错**：① `py/trt_batch_probe.py` 当时的计时把 engine/context 开销混进单次前向——同轮同引擎在 `trt_bench` 里 1.46 ms、在 `batch_probe` 里 4.31 ms，虚高 2.95×；② 电池轮又拿 B=1 作基准横向比。统一口径（buffer 预分配复用、每次前向显式同步、`WARMUP=2` / `RUNS=20`）后才是上面那组数字。
 - **已知坑**：① PyPI 没有 Windows `nvinfer` DLL 的 wheel；② `tensorrt-cu12-libs` 无 `win_amd64` 分发（`No matching distribution`）；③ TRT 11.5 python 绑定无 `BuilderFlag.FP16`（仅 22 个非精度成员），fp16 只能靠 strongly-typed ONNX；④ `detect_image._decode` 只取 `arr[0]`，喂 batch>1 会静默丢样本（实测偏差 **291 px**）——**采用动态批量前必须先把 SimCC 解码向量化**；⑤ `end2end_fp16_dyn.engine` 与静态引擎的 21 点差异实测 **2.008 px**。
+- **双手检测目前是实验特性，真机召回（历史最好 11/50 帧）尚未达标**。
 
 ## 外部静态走查结论
 
