@@ -5,6 +5,11 @@ a1 缓存判断：只含 rtmdet_hand.onnx 的临时目录必须判 end2end.onnx�
    （写成确切文件名 → 命中；0 字节 → 仍算未命中）。
 a3 diagnostics 契约：跑一次 hand_detect_two.run()，把 rec 喂给 camera_two_hand_check.cthc_frame_record，
    不再 KeyError，且 diagnostics.tracks / pruned 都是空列表。
+a5 录制记录 poses（真机 P0 KeyError: 'poses'）：track/detect 两种真实 rec 都过 cthc_frame_record 不抛异常、
+   取出的 poses 与 rec["posesUsed"] 一致、每个窗口条目都带 poses；畸形 rec（窗口缺 poses 键且无 posesUsed）
+   走 .get 兜底求和（缺键按 0 计），而修复前的 get() 默认值写法在同一 rec 上抛 KeyError: 'poses'。
+a6 多帧合成序列（不开摄像头）：逐帧 track/detect 各跑一次再 cthc_frame_record，模拟 cthc_run 采集循环，
+   末了跑 cthc_windows_used / cthc_count / cthc_drop_reasons / cthc_key 等汇总不得崩。
 b5 僵尸 track：track 本帧 pose 刚失败、misses 恰好到 MISS_KILL，检测器在同一位置给出候选 → 候选举
    必须不被关联吞掉，本帧能建出新 track。
 b6 槽位占用：1 个健康 track + 1 个重复大框候选 + 1 只真第二只手 → 最终接受 2 只，重复框走 dedupe_post。
@@ -485,6 +490,155 @@ def sfx_case_vote():
                     and track["votes"] == ["left", "left", "unknown", "right"]}
 
 
+def sfx_window_keys(rec):
+    """每个 windows 条目的键集合里是否有 poses（诊断契约核对用）。"""
+    return [[d.get("window"), "poses" in d] for d in rec["diagnostics"]["windows"]]
+
+
+def sfx_legacy_poses(rec):
+    """修复前的原式，原样复刻：get() 的 default 参数会被立即求值 → 缺 poses 键即 KeyError。"""
+    try:
+        return int(rec.get("posesUsed", sum(d["poses"] for d in rec["diagnostics"]["windows"]))), None
+    except Exception as exc:                             # noqa: BLE001 - 原文上报
+        return None, "%s: %s" % (type(exc).__name__, exc)
+
+
+def sfx_case_record_poses(det, pose, thr, geom, img):
+    """a5：cthc_frame_record 的 poses 取值（真机 P0：KeyError: 'poses'）。
+
+    a) track 模式真实 rec（含需重定位的 track → 出现 local#N 窗口）喂给记录函数，不得抛异常；
+    b) detect 模式真实 rec 喂同一函数，不得抛异常；
+    c) 把 windows 条目的 poses 键删掉（畸形输入）→ 走 .get 兜底而不是崩，且缺键按 0 计；
+    d) 两种模式下取出的 poses 与 rec["posesUsed"] 完全一致，且每个窗口都带 poses 键。
+    """
+    tracker = htt.HttTracker(det, pose, thr, geom)
+    tracker.frame(img, "sfxRecSeed")
+    if tracker.tracks:                                   # 制造 1 个需要局部重定位的 track
+        tracker.tracks[0]["misses"] = 1
+    tracker.last_detect = -(10 ** 6)
+    rec_track = tracker.frame(img, "sfxRecTrack")
+    rec_detect = hd2.run(det, pose, img, "sfxRecDetect", thr, geom)
+
+    rows = {}
+    for name, rec in (("track", rec_track), ("detect", rec_detect)):
+        try:
+            fr = cthc.cthc_frame_record(rec, 7)
+            rows[name] = {"call": "ok", "poses": fr["poses"], "posesUsed": rec["posesUsed"],
+                          "windowPoses": [d.get("poses") for d in rec["diagnostics"]["windows"]],
+                          "windowKeys": sfx_window_keys(rec),
+                          "legacyExpr": sfx_legacy_poses(rec)[1]}
+        except Exception as exc:                         # noqa: BLE001 - 原文上报
+            rows[name] = {"call": "%s: %s" % (type(exc).__name__, exc)}
+
+    # c) 畸形输入：窗口条目一律没有 poses 键（修复前的 local#N 形状），且整帧没有 posesUsed
+    bad = {k: v for k, v in rec_track.items() if k != "posesUsed"}
+    bad["diagnostics"] = dict(rec_track["diagnostics"])
+    bad["diagnostics"]["windows"] = [{k: v for k, v in d.items() if k != "poses"}
+                                     for d in rec_track["diagnostics"]["windows"]]
+    bad_legacy = sfx_legacy_poses(bad)
+    try:
+        bad_fr = cthc.cthc_frame_record(bad, 8)
+        malformed = {"call": "ok", "poses": bad_fr["poses"], "legacyExpr": bad_legacy[1]}
+    except Exception as exc:                             # noqa: BLE001 - 原文上报
+        malformed = {"call": "%s: %s" % (type(exc).__name__, exc)}
+    # 半缺：一个窗口保留 poses=3，其余缺键 → 兜底求和必须是 3（缺键按 0 计，不跳过整条）
+    half = {k: v for k, v in bad.items()}
+    half["diagnostics"] = dict(bad["diagnostics"])
+    half["diagnostics"]["windows"] = [dict(d, **({"poses": 3} if i == 0 else {}))
+                                      for i, d in enumerate(bad["diagnostics"]["windows"])]
+    half_fr = cthc.cthc_frame_record(half, 9)
+    detect_sum = sum(int(d.get("poses") or 0) for d in rec_detect["diagnostics"]["windows"])
+    # track 模式崩溃来源的那个窗口形状：局部重定位窗口（修复前没有 poses 键）。直接取一条真实重定位记录。
+    probe = htt.HttTracker(det, pose, thr, geom)
+    probe.frame(img, "sfxRecProbe")
+    for tr in probe.tracks:
+        tr["misses"] = 1
+    reloc = probe._relocalize(img, 0)
+    reloc_wins = [{"window": d.get("window"), "poses": d.get("poses"), "hasPoses": "poses" in d}
+                  for d in reloc["windows"]]
+    reloc_sum = sum(int(d.get("poses") or 0) for d in reloc["windows"])
+    return {"track": rows["track"], "detect": rows["detect"], "malformed": malformed,
+            "halfMissing": {"poses": half_fr["poses"], "want": 3,
+                            "windows": len(rec_track["diagnostics"]["windows"])},
+            "detectWindowPosesSum": detect_sum, "detectPosesUsed": rec_detect["posesUsed"],
+            "relocAttempt": reloc["attempt"], "relocPoses": reloc["poses"],
+            "relocWindows": reloc_wins, "relocWindowPosesSum": reloc_sum,
+            "relocalizeOn": bool(htt.RELOCALIZE),
+            "pass": (rows["track"].get("call") == "ok" and rows["detect"].get("call") == "ok"
+                     and rows["track"]["poses"] == rec_track["posesUsed"]
+                     and rows["detect"]["poses"] == rec_detect["posesUsed"]
+                     and all(has for _n, has in rows["track"]["windowKeys"])
+                     and all(has for _n, has in rows["detect"]["windowKeys"])
+                     and detect_sum == rec_detect["posesUsed"]
+                     and len(reloc_wins) == reloc["attempt"]
+                     and all(d["hasPoses"] for d in reloc_wins)
+                     and reloc_sum == reloc["poses"]
+                     and malformed.get("call") == "ok" and malformed["poses"] == 0
+                     and bad_legacy[1] is not None
+                     and bad_legacy[1].startswith("KeyError: 'poses'")
+                     and half_fr["poses"] == 3)}
+
+
+def sfx_loop_images():
+    """合成序列图片来源：仓库内双手/单手夹具必选，.dev/fixtures 的双手图存在就一并加进来。"""
+    pool = [os.path.join(HERE, "fixtures", "hand_two_edges_1280x720.png"),
+            os.path.join(HERE, "fixtures", "hand.png"),
+            os.path.join(ROOT, ".dev", "fixtures", "two_hands.png"),
+            os.path.join(ROOT, ".dev", "fixtures", "two_hands_variant_960x700.png")]
+    return [(sfx_rel(p), htt.htt_load(p)) for p in pool if os.path.isfile(p)]
+
+
+def sfx_case_record_loop(det, pose, thr, geom, images, per_image=2):
+    """a6：不打开摄像头的合成序列路径——逐帧跑 track/detect 两种引擎并过 cthc_frame_record。
+
+    等价于 cthc_run 的采集循环（engine["frame"] → cthc_frame_record → 汇总），只是帧从夹具来；每张图
+    连喂 per_image 帧模拟跨帧 track 命中。摄像头分辨率固定，所以 tracker 按图像尺寸分组复用（同一 tracker
+    喂不同尺寸的图会让上一帧的 track bbox 越出画面，那是夹具拼接造成的、真机不存在）。
+    """
+    trackers, frames, errs, mismatched, calls = {}, [], [], [], 0
+    for i, (name, img) in enumerate(images, 1):
+        size = tuple(img.shape[:2])
+        for rep in range(per_image):
+            n = calls + 1
+            tag = "sfxLoop#%d.%d" % (i, rep + 1)
+            for mode in ("track", "detect"):
+                calls += 1
+                try:
+                    if mode == "track":
+                        tracker = trackers.get(size)
+                        if tracker is None:
+                            tracker = trackers[size] = htt.HttTracker(det, pose, thr, geom)
+                        rec = tracker.frame(img, tag)
+                    else:
+                        rec = hd2.run(det, pose, img, tag, thr, geom)
+                    fr = cthc.cthc_frame_record(rec, n)
+                except Exception as exc:                 # noqa: BLE001 - 原文上报
+                    errs.append({"i": n, "image": name, "mode": mode,
+                                 "err": "%s: %s" % (type(exc).__name__, exc)})
+                    continue
+                if fr["poses"] != rec["posesUsed"]:
+                    mismatched.append({"i": n, "mode": mode, "got": fr["poses"],
+                                       "want": rec["posesUsed"]})
+                if mode == "track":
+                    frames.append(fr)
+    summary = {}
+    if frames:                                           # 采集循环之后 cthc_run 会跑这些汇总
+        best = max(frames, key=cthc.cthc_key)
+        summary = {"windowsUsed": cthc.cthc_windows_used(frames),
+                   "trackCounts": cthc.cthc_track_counts(frames),
+                   "dropReasons": len(cthc.cthc_drop_reasons(frames)),
+                   "hitModes": cthc.cthc_count(f["hit_mode"] for f in frames),
+                   "firstMiss": cthc.cthc_second_miss_reasons(frames),
+                   "bestKey": list(cthc.cthc_key(best)),
+                   "posesPerFrame": [f["poses"] for f in frames]}
+    want = len(images) * per_image
+    return {"images": [n for n, _i in images], "sizes": sorted([list(s) for s in trackers]),
+            "trackFrames": len(frames), "wantTrackFrames": want, "calls": calls,
+            "errors": errs, "posesMismatch": mismatched, "summary": summary,
+            "pass": (len(images) >= 2 and not errs and not mismatched
+                     and len(frames) == want and len(trackers) >= 1)}
+
+
 def sfx_boxes(det, img):
     """从仓库双手夹具上取两只真手框（按面积降序）。"""
     local, _meta = det.detect(img, "full")
@@ -508,6 +662,13 @@ def main():
         res["runtime"]["detBoxes"] = len(boxes)
         res["cases"]["a1_cache"] = sfx_case_cache()
         res["cases"]["a3_diag_contract"] = sfx_case_diag(det, pose, thr, geom, img)
+        res["cases"]["a5_record_poses"] = sfx_case_record_poses(det, pose, thr, geom, img)
+        images = sfx_loop_images()
+        res["runtime"]["loopImages"] = [n for n, _i in images]
+        if len(images) >= 2:
+            res["cases"]["a6_record_loop"] = sfx_case_record_loop(det, pose, thr, geom, images)
+        else:
+            res["errors"].append("合成序列图片来源不足（%d 张），a6 无法构造" % len(images))
         res["cases"]["a4_paths"] = sfx_case_paths()
         res["cases"]["c1_gate_cfg"] = sfx_case_gate_cfg()
         res["cases"]["c2_rgb_bgr"] = sfx_case_rgb_bgr()

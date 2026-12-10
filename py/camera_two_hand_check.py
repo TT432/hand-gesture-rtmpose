@@ -120,7 +120,8 @@ def cthc_draw_hand(frame_bgr, hand):
     text = "%s %s 框分 %.2f 强点 %d/21" % (CTHC_HAND_ZH.get(label, "手性未知"),
                                           "--" if hd.get("confidence") is None
                                           else "%.2f" % hd["confidence"],
-                                          float(hand["det_score"]), int(hand["kpsStrong"]))
+                                          float(hand.get("det_score") or 0.0),
+                                          int(hand.get("kpsStrong") or 0))
     return [(b[0], max(0, b[1] - 26), text, color)]
 
 
@@ -156,36 +157,43 @@ def cthc_frame_record(rec, idx):
     """一帧的紧凑记录（含每手 21 点有效性 + 窗口命中分布），供统计与最佳帧挑选用。
 
     用 rec["handsFull"]：run()/Tracker.frame() 里 rec["hands"] 是裁剪视图（没有 kps21 / accepted），
-    handsFull 才是全量手。detect_ran / poses 在两种模式下都取得到（旧 rec 无这两字段时按窗口推断）。
+    handsFull 才是全量手。diagnostics.windows 在两种模式下都带 poses，但这里仍逐键 .get(..., 0) 兜底：
+    dict.get(k, default) 的 default 会被**立即求值**，把窗口求和写进 get 第二参 = 缺 poses 键即崩（真机 P0）。
     """
-    hands = []
-    for hh in rec["handsFull"]:
-        hd = hh.get("handedness") or {}
-        hands.append({"bbox": hh["bbox"], "det_score": hh["det_score"],
-                      "handedness": hd.get("label"), "handedness_conf": hd.get("confidence"),
-                      "kps_strong": int(hh["kpsStrong"]), "kps_valid": int(hh["kpsStrong"]) == 21,
-                      "kps_mean": hh["kpsScoreMean"], "window": hh.get("window"),
-                      "clipped": hh.get("clipped")})
-    windows = rec["diagnostics"]["windows"]
     diag = rec.get("diagnostics") or {}
+    windows = diag.get("windows") or []
+    hands = []
+    for hh in rec.get("handsFull") or []:
+        hd = hh.get("handedness") or {}
+        strong = int(hh.get("kpsStrong") or 0)
+        hands.append({"bbox": hh.get("bbox"), "det_score": hh.get("det_score"),
+                      "handedness": hd.get("label"), "handedness_conf": hd.get("confidence"),
+                      "kps_strong": strong, "kps_valid": strong == 21,
+                      "kps_mean": hh.get("kpsScoreMean"), "window": hh.get("window"),
+                      "clipped": hh.get("clipped")})
     # diagnostics 契约：两种模式都提供 tracks / pruned（detect 模式为同形的空列表），这里仍用 .get()
     # 防御，避免旧版 rec 或未来字段调整时首帧就 KeyError。
     tracks = diag.get("tracks") or []
     pruned = diag.get("pruned") or []
-    return {"i": idx, "hands": hands, "det_ms": rec["det_ms"], "pose_ms": rec["pose_ms"],
-            "total_ms": rec["total_ms"], "windows_run": rec["windowsPasses"],
-            "windows_used": rec["windows_used"], "hit_mode": rec["hitMode"],
-            "detect_ran": bool(rec.get("detectRan", bool(rec["windowsPasses"]))),
-            "poses": int(rec.get("posesUsed", sum(d["poses"] for d in windows))),
+    if "posesUsed" in rec and rec["posesUsed"] is not None:
+        poses = int(rec["posesUsed"])
+    else:                                                # 回退口径：窗口求和，缺 poses 键按 0 计
+        poses = sum(int(d.get("poses") or 0) for d in windows)
+    return {"i": idx, "hands": hands, "det_ms": rec.get("det_ms"), "pose_ms": rec.get("pose_ms"),
+            "total_ms": rec.get("total_ms"), "windows_run": rec.get("windowsPasses") or [],
+            "windows_used": rec.get("windows_used") or {}, "hit_mode": rec.get("hitMode"),
+            "detect_ran": bool(rec.get("detectRan", bool(rec.get("windowsPasses")))),
+            "poses": poses,
             "track_count": rec.get("trackCount"),
             "second_miss_reason": rec.get("secondTrackMissReason"),
-            "track_misses": [[t["id"], t["misses"]] for t in tracks],
-            "pruned": [p["id"] for p in pruned],
-            "stop_reason": rec["stopReason"],
-            "cand_reasons": [[d["window"],
-                              [[round(c["score"], 4), "".join(c["clipped"]),
+            "track_misses": [[t.get("id"), t.get("misses")] for t in tracks],
+            "pruned": [p.get("id") for p in pruned],
+            "stop_reason": rec.get("stopReason"),
+            "cand_reasons": [[d.get("window"),
+                              [[round(float(c.get("score") or 0.0), 4),
+                                "".join(c.get("clipped") or ""),
                                 (c.get("verified") or {}).get("accepted"),
-                                (c.get("dropReason") or "")[:60]] for c in d["cands"]]]
+                                (c.get("dropReason") or "")[:60]] for c in (d.get("cands") or [])]]
                              for d in windows]}
 
 

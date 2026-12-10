@@ -918,7 +918,7 @@ class HttTracker:
                    "rows": meta["rows"], "scoreMax": meta["scoreMax"],
                    "scale": round(meta["scale"], 6),
                    "magVsFull": round((hd2.DET_SIZE / float(max(cw, ch))) / full_scale, 3),
-                   "verified": 0, "pose_ms": 0.0, "ok": False, "usedBbox": None,
+                   "verified": 0, "poses": 0, "pose_ms": 0.0, "ok": False, "usedBbox": None,
                    "kpsBbox": None, "cands": []}
             for i, c in enumerate(hd2.nms(local)):
                 cand = dict(c, bbox=htt_map_local(c["bbox"], x0, y0), rank=i,
@@ -945,6 +945,7 @@ class HttTracker:
                                       self.track_geom, tr["id"])
                 st["poses"] += 1
                 win["verified"] += 1
+                win["poses"] += 1                        # 本窗口实际跑的 pose 次数（诊断契约键）
                 st["pose_ms"] += rec["pose_ms"]
                 win["pose_ms"] = round(win["pose_ms"] + rec["pose_ms"], 3)
                 if not rec["accepted"]:
