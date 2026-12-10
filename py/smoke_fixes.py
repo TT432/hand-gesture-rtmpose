@@ -419,7 +419,10 @@ def sfx_case_handedness(pose, thr, geom, img, box):
     改成「5 点均值 ≥0.20 且至少 4 点 ≥0.12」：这里同时验两条判据各自能拦住退化分数、能被参数放行、
     以及夹具单帧上与纯几何结果逐字段一致（门槛不触发时不允许改变任何字段）。
     """
-    rec = htt.htt_pose_record(pose, img, box, thr, dict(geom, min_area_ratio=htt.PREGATE_MIN_AREA))
+    # 输入是**检测候选框**：生产路径里候选验证恒走 CAND_PAD(1.6)，这里显式传 pad 让本用例只测手性判据，
+    # 不受跟踪 crop 口径（TRACK_PAD 1.3→1.25 跟随 mmpose 官方 padding）变化影响。
+    rec = htt.htt_pose_record(pose, img, box, thr, dict(geom, min_area_ratio=htt.PREGATE_MIN_AREA),
+                              pad=htt.CAND_PAD)
     pts = [list(p) for p in rec["kps21"]]
     geo = hn.hn_geometry(pts)                                # 纯几何：分数门槛完全不参与
     gated = hn.hn_compute_handedness(pts)                    # 现行口径

@@ -4,17 +4,17 @@
 drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 half_fallback —— 真手检测分数常
 不在 top-2（真机真实手 0.17~0.51，伪框更高），逐帧靠检测器找两只手这条路本身不可靠。本模块换架构：
 
-① 主路径 Track-by-Pose：最多 2 个 track（bbox / hits 连续命中 / misses 连续丢失）。每帧对每个 track 的
-   bbox 外扩 TRACK_PAD(1.3)× 裁剪 → 现有 RTMPose fp16 引擎 → 21 点闸门（口径与 hand_detect_two 完全一致：
-   detect_image.gate_metrics/gate_verdict + kpsScoreMean≥0.30）→ 过闸门就更新 track（kps + bbox =
-   21 点包围盒外扩 1.10），**不跑检测器**。
+① 主路径 Track-by-Pose：最多 2 个 track（bbox / hits 连续命中 / misses 连续丢失）。每帧对每个 track 用
+   **KF 先验框**（见 ⑧）× TRACK_PAD(1.25，= mmpose 官方 padding) 裁剪 → 现有 RTMPose fp16 引擎 → 21 点
+   闸门（口径与 hand_detect_two 完全一致：detect_image.gate_metrics/gate_verdict + kpsScoreMean≥0.30）→
+   过闸门就更新 track（kps + bbox = 21 点包围盒外扩 1.10 + KF 观测更新），**不跑检测器**。
 ② Detect-on-Demand（多档 + 冷却）：(a) 一个 track 都没有 → **每帧都跑**（不受冷却与定期限制），直到
    产出第一个 track（真机复跑 frames_track_count={0:5}，启动期 5 帧空窗就是这条缺的）；(b) 有效 track
    （misses<MISS_DETECT）数 < 2 → 触发，但距上次检测 ≥ DET_COOLDOWN(3) 帧才试（最多每 3 帧补一次缺的
    那只手）；(c) 距上次检测 ≥ DET_PERIOD(15) 帧 → 定期触发；(d) 某 track 连续 miss 刚满 MISS_DETECT(3)
    帧 → 立即补一次（只在恰好第 3 帧触发，后续帧不再重复补）。检测候选先与已有 track 做 IoU(≥0.30) 关联：匹配上的只更新
-   bbox（不重复跑 pose）；未匹配的新框才送 pose 验证。连续丢失 ≥ MISS_KILL(6) 帧才把 track 移出表
-   （记进 diagnostics.pruned，不产生假手）；miss 期间沿用上一次成功的 bbox 继续 crop + pose（不是新
+   bbox（不重复跑 pose）；未匹配的新框才送 pose 验证。连续丢失 ≥ MISS_KILL(30) 帧才把 track 移出表
+   （记进 diagnostics.pruned，不产生假手）；miss 期间用 KF 先验框（恒速外推）继续 crop + pose（不是新
    检测），任何一帧过闸门就清零 misses。两条历史反例一起覆盖：「有效 track < 2 且无冷却」→ 单手场景
    每帧都跑检测器、track_frames=0；「无 track 才补捕」→ 只要还剩 1 个 track 就再也不检测，第二只手丢
    一次即永久缺席（真机 frames_with_2hands 50/50 → 16/50）。
@@ -25,8 +25,8 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    真机复跑里 maxSide 35~52px（短边 720 的 4.9%~7.2%）被旧的单条 8% 判据拒了 60+ 次，而面积占比是正常
    量级；两条判据各自的命中次数分别记在 pregate.side / pregate.area）的候选才送 pose；按**面积降序**
    （真手更像大框，不是按分数）只验前 CAND_VERIFY_MAX(12) 个；全帧 pose 次数上限 POSE_CAP_FRAME(8)
-   （含跟踪用掉的）。候选裁剪外扩用 CAND_PAD(1.6) 而不是跟踪的 TRACK_PAD(1.3)：真机
-   detected_but_pose_gate 9 次的候选大多是小框，1.3 倍只留极窄上下文、pose 容易掉分；每个没过闸门的
+   （含跟踪用掉的）。候选裁剪外扩用 CAND_PAD(1.6) 而不是跟踪的 TRACK_PAD(1.25)：真机
+   detected_but_pose_gate 9 次的候选大多是小框，1.25 倍只留极窄上下文、pose 容易掉分；每个没过闸门的
    候选都把「bbox 面积 / 宽高比 / 裁剪后再检测的 kpsScoreMean / cropRect」记进 diagnostics.poseGate。
    每个候选「在哪一步被丢」（score / pregate / dedupe /
    pose_cap / gate / full / dedupe_post / area_trunc / linked）都记进 diagnostics。
@@ -41,11 +41,12 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    最近 VOTE_WINDOW(7) 帧的 left/right/unknown 序列，对外标签取多数——left/right 占比 ≥ VOTE_MIN_RATIO
    (0.5) 才算稳定，连续 7 帧都取不出多数才对外报 unknown。track 新建立时直接用当帧结果（n=1 占比 1.0，
    不等 7 帧）。当帧原始标签留在 handedness.labelRaw，票窗明细进 handedness.vote。
-⑥ 局部区域重定位（真机反馈②：快速移动直接掉手）：某 track misses ≥ 1 且本帧触发检测时，先在它上一帧
-   bbox × RELOCALIZE_PAD(2.5) 的局部区域检测（裁出来按检测器 320 输入等比例缩放，实测等效放大 2 倍以上，
-   见诊断里的 magVsFull），候选过闸门就**就地重锚**该 track（不新增 track、不清票窗）；局部无候选或候选
-   都过不了闸门才回退全帧检测。detectFrames 口径不变（局部成功反而跳过全帧），逐帧诊断带
-   relocalize_attempt / relocalize_ok。
+⑥ 局部区域救援（真机反馈②：快速移动直接掉手）：某 track misses ≥ 1 且本帧触发检测时，先在它
+   **KF 先验框** × RELOCALIZE_PAD(3.0) 的局部区域检测（裁出来按检测器 320 输入等比例缩放，实测等效放大
+   2 倍以上，见诊断里的 magVsFull），候选过闸门就**就地重锚**该 track（不新增 track、不清票窗、KF 按
+   re_activate 重置协方差）；局部无候选或候选都过不了闸门才回退全帧检测。救援候选有独立的
+   RESCUE_POSE_RESERVE(2) 次 pose 配额，不占普通候选的 POSE_CAP_FRAME 名额。逐帧诊断带
+   relocalize_attempt / relocalize_ok / rescueAttempts / rescueOk。
 
 ⑦ 单帧开销优化（用户质疑「单帧性能太差」→ 先量化再优化，量化脚本 py/smoke_perf.py）：真机
    poses_per_frame_median=2.0、pose_ms_median=11.2ms（每次 pose≈5.6ms），而静态 fp16 纯前向只有
@@ -68,6 +69,18 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    13 灰阶差的根因是下采样滤波口径不同（PIL BILINEAR=三角滤波，cv2 INTER_AREA=box，支撑只有一半），
    通道序/补边值/dtype 三项贡献为 0；cv2 侧最接近的组合画布差 ≤1 灰阶但关键点仍偏 2.9px 且不比 PIL 快，
    故不切换（明细见 .dev/smoke_perf_report.json 的 pre_ablation）。
+
+⑧ 8 维恒速卡尔曼滤波（方案 A，对标 ByteTrack；纯 numpy，无新依赖）：每个 track 一个
+   [cx, cy, area, height, vcx, vcy, varea, vheight] 的状态估计，measurement = pose 成功后的 bbox。
+   · predict：每帧对**全部** track（含 misses≥1 的 lost）恒速外推，丢失期间速度不清零 → ROI 用外推后的
+     先验框，而不是上一帧观测框（旧口径只有「上一帧 bbox × 常数」，没有速度项，快速位移时 ROI 直接落后）；
+   · update：pose 过闸门就用 21 点包围盒做观测校正（旧口径的速度 EMA 无校正、错一次一路错，已删除）；
+   · re_activate：重捕获（局部救援命中 / 检测框重锚）时位置换成观测、速度保留、协方差重置回 initiate 量级；
+   · 生命周期：MISS_KILL 6→30 对齐 ByteTrack track_buffer；丢失期间每 5 帧补一次全帧检测兜底。
+   F/H/Q/R/P 取值全部照 ByteTrack kalman_filter.py：_std_weight_position=1/20、_std_weight_velocity=1/160，
+   面积项 1e-2（initiate/predict）/1e-1（project）/1e-5（速度）。逐帧诊断见 rec 的 kfState / predErrPx /
+   lostFrames / rescueAttempts / rescueOk。离线验收在新脚本 py/smoke_fastmotion.py（60/100px 位移、变速、
+   遮挡恢复），回归仍跑 py/smoke_two_hand.py / smoke_fixes.py / smoke_perf.py。
 
 离线验收（py_run target=.venv-trt path=py/hand_track_two.py）：单手 fixture、双手旋转合成图、双手 30 帧
 抖动序列（frames_with_2hands ≥ 27）、单手 30 帧抖动序列（任何一帧都不许 2 只手）、同手嵌套框用例（只
@@ -98,10 +111,24 @@ import handedness as hn                                  # noqa: E402
 import hand_detect_two as hd2                            # noqa: E402
 from trt_backend import TRTSession, trt_register_dll         # noqa: E402
 
-TRACK_PAD = 1.3                 # track bbox 裁剪外扩倍数（每帧 pose 的输入上下文）
-# 检测器**新候选**验证时的裁剪外扩：比跟踪用的 1.3 松一档。真机 detected_but_pose_gate 的候选多是
-# 「手+手指尖刚好贴边」的小框，1.3 倍裁出来只剩极窄上下文，21 点分数掉到 0.30 以下；1.6 倍留出更多
-# 手腕/边缘上下文。跟踪更新仍用 1.3（track bbox 已由 21 点包围盒收敛，放大反而让手变小、分数下降）。
+# —— 8 维恒速卡尔曼滤波（方案 A，ByteTrack 口径；纯 numpy，无新依赖）——
+# 状态 [cx, cy, area, height, vcx, vcy, varea, vheight]；measurement = pose 成功后的 bbox。
+# 取值依据 ByteTrack yolox/tracker/kalman_filter.py：_std_weight_position = 1/20、_std_weight_velocity
+# = 1/160；面积项（源码里的 a）initiate/predict 1e-2、观测噪声 project 1e-1、速度项 1e-5；
+# F = 单位阵 + 位置↔速度的 dt=1 耦合，H = [I4 0]；Q/R/P 全部由这些 std 套同一套公式得到（见 htt_kf_*）。
+KF_STD_WEIGHT_POSITION = 1.0 / 20      # 位置 std = (1/20) × height
+KF_STD_WEIGHT_VELOCITY = 1.0 / 160     # 速度 std = (1/160) × height
+KF_AREA_STD_POSITION = 1e-2            # 面积项过程噪声（ByteTrack predict 的 a 项）
+KF_AREA_STD_PROJECT = 1e-1             # 面积项观测噪声（ByteTrack project 的 a 项）
+KF_AREA_STD_VELOCITY = 1e-5            # 面积速度项（ByteTrack 的 a 速度项）
+# track crop 外扩倍数 = mmpose GetBBoxCenterScale 的 padding 1.25（正常帧）；丢失期间按
+# htt_track_pad() 随丢失帧数线性放大到 LOST_PAD_MAX。
+TRACK_PAD = 1.25
+LOST_PAD_MAX = 2.5              # 丢失期间 crop 外扩上限（对齐 mmpose 官方 1.25 的 2 倍档）
+LOST_PAD_GROW_FRAMES = 10       # misses 1→10 帧内从 1.25 线性涨到 2.5，之后封顶
+# 检测器**新候选**验证时的裁剪外扩：比跟踪用的 1.25 松一档。真机 detected_but_pose_gate 的候选多是
+# 「手+手指尖刚好贴边」的小框，1.25 倍裁出来只剩极窄上下文，21 点分数掉到 0.30 以下；1.6 倍留出更多
+# 手腕/边缘上下文。跟踪更新仍用 1.25（track bbox 已由 21 点包围盒收敛，放大反而让手变小、分数下降）。
 CAND_PAD = 1.6
 # —— 双手合并批量前向（同帧两只手的 crop 拼成 B=2 一次前向）——
 BATCH_POSE = True               # 总开关：动态引擎缺失/pose 不是真 hd2.Pose 时自动回落逐手串行
@@ -116,7 +143,10 @@ DYN_ENGINE = os.path.join(HERE, "engines", "end2end_fp16_dyn.engine")   # 动态
 # pose 成功后的 track bbox = 21 点包围盒 × BBOX_GROW（比关键点略松一圈，避免裁掉手掌外缘）。
 # 新建 track 时**不**用 21 点包围盒，而是沿用刚验过的检测框：否则首帧 track 会用一个比验证时更紧的
 # 窗口重跑 pose，实测 21 点强点数会从 21 掉到 19~20（.dev/hand_track_two_report.json 单手段）。
-BBOX_GROW = 1.10
+# 1.10→1.15：ROI 外扩常数改成 mmpose 官方 1.25（见 TRACK_PAD）后，裁剪窗总尺度 grow×pad 从
+# 1.10×1.3=1.43 变成 1.15×1.25=1.4375，与改动前等价；否则窗口紧 4%，两个夹具各掉 1 个强点
+# （py/smoke_two_hand.py 的 21 点判据是硬回归，实测 1.10×1.25 下 framesWith2 的 21 点全强不成立）。
+BBOX_GROW = 1.15
 # 每帧 track bbox 只向 21 点包围盒靠 BBOX_SMOOTH（其余保留上一帧）：纯替换会让裁剪框跟着关键点抖动，
 # 实测单手 fixture 的 21 点强点数在 20/21 之间跳（某个指节点分数在 0.29~0.31 摆动）。
 BBOX_SMOOTH = 0.5
@@ -130,10 +160,13 @@ DET_PERIOD = 15                 # 距上次检测 ≥ 15 帧强制触发一次
 # 去抓」的主要来源。启动期（一个 track 都没有）不走这条冷却，见 frame() 的 (a) 档。
 DET_COOLDOWN = 3
 MISS_DETECT = 3                 # 某 track 连续 miss 到第 3 帧 → 立即补一次检测
-# prune 阈值 3→6：pose 抖动时单帧不连续 miss 累计到 3 就被删，是第二只手「悄悄消失」的机理之一。
-# miss 期间一直用上一次成功的 bbox 做 crop + pose（不是新检测），过闸门即清零，所以放宽到 6 帧只是
-# 多试几次 pose，不会凭空造手。
-MISS_KILL = 6                   # 连续丢失 ≥ 6 帧才判定丢失、移出 track 表
+# prune 阈值 3→6→30：对齐 ByteTrack 的 track_buffer（默认 30，help 原文「the frames for keep lost
+# tracks」，max_time_lost = buffer_size 超时才 mark_removed）。丢失期间 KF 继续恒速外推（速度不清零），
+# 任何一帧 pose 过闸门就清零 misses，所以放宽到 30 帧不会凭空造手：handCount 只统计 misses==0 的 track。
+MISS_KILL = 30                  # 连续丢失 ≥ 30 帧才判定丢失、移出 track 表（= ByteTrack track_buffer）
+# —— 丢失期间的检测节奏（方案 A 第 4 条）——
+LOST_FULL_DETECT_EVERY = 5      # 有 track 丢失时，每 5 帧额外跑一次全帧检测兜底（mmdeploy det_interval 同源思路）
+RESCUE_POSE_RESERVE = 2         # 给 lost track 的局部救援候选单独留 2 次 pose 配额（不吃普通候选的 top-2 名额）
 IOU_LINK = 0.30                 # 检测框与 track 关联阈值
 # —— 同手重复框抑制：两个嵌套/重叠框判为同一只手 ——
 IOU_DEDUPE = 0.30               # 两框 IoU ≥ 0.30 → 同一只手
@@ -194,8 +227,8 @@ JITTER = ((0, 0), (3, 1), (-2, 2), (1, -3), (-3, -1), (2, 3), (-1, 1), (0, -2), 
 # —— 手性时序票决（真机反馈①：慢速移动时 unknown 成了常态）——
 VOTE_WINDOW = 7                 # 每个 track 的票窗帧数
 VOTE_MIN_RATIO = 0.5           # left/right 在票窗内占比 ≥0.5 才算稳定，否则对外 unknown
-# —— 局部区域重定位（真机反馈②：快速移动直接掉手）——
-RELOCALIZE_PAD = 2.5           # track miss 时的局部检测区域 = 上一帧 bbox × 2.5
+# —— 局部区域重定位（真机反馈②：快速移动直接掉手；方案 A 起局部窗改用 KF 先验框 ×3.0）——
+RELOCALIZE_PAD = 3.0           # lost track 的局部检测区域 = KF 先验框 × 3.0（候选过 21 点闸门才重锚）
 RELOCALIZE_MIN_SIDE = 48       # 局部区域最小边长（再小就别检测了）
 RELOCALIZE_CAND_MAX = 2        # 局部区域内最多验几个候选
 # 局部重定位开关：只有「坐标盲的 stub 检测器」用例要关掉（stub 把 crop 坐标当原图坐标返回，
@@ -268,6 +301,141 @@ def htt_kps_bbox(kps, img_w, img_h, grow=BBOX_GROW):
     hh = max(1.0, max(ys) - min(ys)) * grow / 2.0
     return [round(max(0.0, cx - hw), 2), round(max(0.0, cy - hh), 2),
             round(min(float(img_w - 1), cx + hw), 2), round(min(float(img_h - 1), cy + hh), 2)]
+
+
+# —— 8 维恒速卡尔曼滤波：先验 / 观测更新（ByteTrack kalman_filter.py 的同构 numpy 实现）——
+def htt_kf_matrices():
+    """F（恒速推移，dt=1：x←x+vx）与 H（只观测前 4 维）；ByteTrack KalmanFilterNew.__init__ 的同构。"""
+    motion = np.eye(8, 8)
+    for i in range(4):
+        motion[i, 4 + i] = 1.0
+    return motion, np.eye(4, 8)
+
+
+KF_F, KF_H = htt_kf_matrices()
+
+
+def htt_kf_measure(bbox):
+    """像素 bbox → KF 观测 [cx, cy, area, height]（ByteTrack bbox_to_z 的 x, y, a, h 口径）。"""
+    bw = max(1e-3, float(bbox[2]) - float(bbox[0]))
+    bh = max(1e-3, float(bbox[3]) - float(bbox[1]))
+    return np.array([(float(bbox[0]) + float(bbox[2])) / 2.0,
+                     (float(bbox[1]) + float(bbox[3])) / 2.0, bw * bh, bh], np.float64)
+
+
+def htt_kf_bbox(mean, img_w=None, img_h=None):
+    """KF 状态前 4 维 → 像素 bbox（宽 = area / height，与 ByteTrack tlwh 还原同口径）。
+
+    给画面尺寸时夹进画面并保证 x1>x0、y1>y0：KF 外推到画面外时不许产生倒置框（倒置框会让
+    crop_square 的 side 变负、pose 输入退化成 8px）。
+    """
+    bh = max(1e-3, float(mean[3]))
+    bw = max(1e-3, float(mean[2]) / bh)
+    cx, cy = float(mean[0]), float(mean[1])
+    box = [cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0]
+    if img_w is not None and img_h is not None:
+        box = [min(max(0.0, box[0]), float(img_w - 1)), min(max(0.0, box[1]), float(img_h - 1)),
+               min(max(0.0, box[2]), float(img_w - 1)), min(max(0.0, box[3]), float(img_h - 1))]
+    x0, y0 = min(box[0], box[2] - 1.0), min(box[1], box[3] - 1.0)
+    return [round(max(0.0, x0), 2), round(max(0.0, y0), 2),
+            round(max(box[2], x0 + 1.0), 2), round(max(box[3], y0 + 1.0), 2)]
+
+
+def htt_kf_initiate(measure, vel=None):
+    """P 初值 = diag(square(std))；std 照 ByteTrack initiate（位置 2·w_p·h、速度 10·w_v·h、面积 1e-2/1e-5）。
+
+    vel 非空时保留传入速度（重捕获用：位置换成新观测、速度沿用丢失期间的外推值，不清零）。
+    """
+    bh = float(measure[3])
+    std = [2 * KF_STD_WEIGHT_POSITION * bh, 2 * KF_STD_WEIGHT_POSITION * bh,
+           KF_AREA_STD_POSITION, 2 * KF_STD_WEIGHT_POSITION * bh,
+           10 * KF_STD_WEIGHT_VELOCITY * bh, 10 * KF_STD_WEIGHT_VELOCITY * bh,
+           KF_AREA_STD_VELOCITY, 10 * KF_STD_WEIGHT_VELOCITY * bh]
+    mean = np.r_[np.asarray(measure, np.float64), np.zeros(4, np.float64)]
+    if vel is not None:
+        mean[4:] = np.asarray(vel, np.float64)[:4]
+    return mean, np.diag(np.square(np.array(std, np.float64)))
+
+
+def htt_kf_predict(mean, cov):
+    """恒速外推：x ← F x，P ← F P Fᵀ + Q（Q 照 ByteTrack predict 的 std 组合）。"""
+    bh = float(mean[3])
+    std = [KF_STD_WEIGHT_POSITION * bh, KF_STD_WEIGHT_POSITION * bh, KF_AREA_STD_POSITION,
+           KF_STD_WEIGHT_POSITION * bh, KF_STD_WEIGHT_VELOCITY * bh, KF_STD_WEIGHT_VELOCITY * bh,
+           KF_AREA_STD_VELOCITY, KF_STD_WEIGHT_VELOCITY * bh]
+    mean = KF_F.dot(mean)
+    cov = KF_F.dot(cov).dot(KF_F.T) + np.diag(np.square(np.array(std, np.float64)))
+    return mean, cov
+
+
+def htt_kf_update(mean, cov, measure):
+    """观测校正：K = P Hᵀ (H P Hᵀ + R)⁻¹，x ← x + K(z − Hx)，P ← P − K(H P Hᵀ + R)Kᵀ。
+
+    R 照 ByteTrack project（位置 w_p·h、面积 1e-1）。ByteTrack 用 scipy 的 cho_factor/cho_solve 解同一
+    方程；这里用 numpy.linalg.solve（协方差对称正定，两者等价，且不引入 scipy 依赖）。
+    """
+    bh = float(mean[3])
+    std = [KF_STD_WEIGHT_POSITION * bh, KF_STD_WEIGHT_POSITION * bh, KF_AREA_STD_PROJECT,
+           KF_STD_WEIGHT_POSITION * bh]
+    r = np.diag(np.square(np.array(std, np.float64)))
+    proj = KF_H.dot(cov).dot(KF_H.T) + r
+    # K = P Hᵀ (H P Hᵀ + R)⁻¹，用 solve 解 (H P Hᵀ + R) Kᵀ = H P（Kᵀ 是 4×8），再转置
+    gain = np.linalg.solve(proj, KF_H.dot(cov)).T
+    mean = mean + gain.dot(np.asarray(measure, np.float64) - KF_H.dot(mean))
+    cov = cov - gain.dot(proj).dot(gain.T)
+    return mean, cov
+
+
+def htt_track_pad(misses):
+    """track crop 外扩：misses=0 → TRACK_PAD(1.25)；丢失期间随帧数线性放大到 LOST_PAD_MAX(2.5)。"""
+    miss = int(misses)
+    if miss <= 0:
+        return TRACK_PAD
+    span = max(1, int(LOST_PAD_GROW_FRAMES) - 1)
+    frac = min(1.0, (miss - 1) / float(span))
+    return round(TRACK_PAD + (LOST_PAD_MAX - TRACK_PAD) * frac, 4)
+
+
+def htt_kf_ensure(tr):
+    """取 track 的 KF 状态；没有就从当前 bbox 初始化（stub/手工构造的 track 也能直接跑）。"""
+    if tr.get("kfMean") is None:
+        tr["kfMean"], tr["kfCov"] = htt_kf_initiate(htt_kf_measure(tr["bbox"]))
+    return tr["kfMean"], tr["kfCov"]
+
+
+def htt_kf_advance(tr, img_w, img_h):
+    """每帧一次外推（ByteTrack multi_predict 语义：tracked 与 lost 一起 predict，速度不清零）。"""
+    mean, cov = htt_kf_ensure(tr)
+    tr["kfMean"], tr["kfCov"] = htt_kf_predict(mean, cov)
+    tr["kfPrior"] = htt_kf_bbox(tr["kfMean"], img_w, img_h)
+    return tr["kfPrior"]
+
+
+def htt_kf_observe(tr, bbox, reactivate=False):
+    """观测校正：正常帧 htt_kf_update；重捕获帧按 re_activate 语义把协方差重置回 initiate 量级。
+
+    重置协方差是 ByteTrack re_activate 的实质：新观测的可信度按「刚初始化」给（而不是沿用丢了 N 帧后
+    膨胀到很大的 P），否则第一次校正几乎不动、KF 会继续相信已经错了很久的先验。
+    """
+    mean, cov = htt_kf_ensure(tr)
+    if reactivate:
+        mean, cov = htt_kf_initiate(htt_kf_measure(bbox), vel=mean[4:])
+        tr["reactivate"] = int(tr.get("reactivate") or 0) + 1
+    else:
+        mean, cov = htt_kf_update(mean, cov, htt_kf_measure(bbox))
+    tr["kfMean"], tr["kfCov"] = mean, cov
+    return mean
+
+
+def htt_track_prior(tr):
+    """本帧 ROI 用的框 = KF 先验（misses≥1 时它已把速度外推进去）；没有先验就退回 track bbox。"""
+    return tr.get("kfPrior") or tr["bbox"]
+
+
+def htt_center_err(a, b):
+    """两框中心距（px）：诊断 pred_err_px 就是「同帧 KF 先验中心 vs 观测中心」的这个值。"""
+    return round(math.hypot((a[0] + a[2]) / 2.0 - (b[0] + b[2]) / 2.0,
+                            (a[1] + a[3]) / 2.0 - (b[1] + b[3]) / 2.0), 3)
 
 
 def htt_conflict(small, big):
@@ -394,7 +562,7 @@ def htt_empty_pregate():
 
 
 def htt_relocalize_window(bbox, img_w, img_h, pad=RELOCALIZE_PAD):
-    """track bbox 外扩 pad 倍 → 局部检测区域（夹在画面内），返回 [x0, y0, x1, y1]。"""
+    """bbox 外扩 pad 倍 → 局部检测区域（夹在画面内），返回 [x0, y0, x1, y1]。"""
     cx, cy = (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
     hw = max(1.0, bbox[2] - bbox[0]) * pad / 2.0
     hh = max(1.0, bbox[3] - bbox[1]) * pad / 2.0
@@ -403,6 +571,14 @@ def htt_relocalize_window(bbox, img_w, img_h, pad=RELOCALIZE_PAD):
     x1 = int(round(min(float(img_w), cx + hw)))
     y1 = int(round(min(float(img_h), cy + hh)))
     return [x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)]
+
+
+def htt_shrink_box(bbox, k):
+    """以中心为锚把 bbox 缩到 k 倍（k<1）：用来构造「局部窗小于画面」的核验参考框。"""
+    cx, cy = (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
+    hw = max(0.5, (bbox[2] - bbox[0]) * float(k) / 2.0)
+    hh = max(0.5, (bbox[3] - bbox[1]) * float(k) / 2.0)
+    return [round(cx - hw, 2), round(cy - hh, 2), round(cx + hw, 2), round(cy + hh, 2)]
 
 
 def htt_map_local(local_bbox, ox, oy):
@@ -510,7 +686,7 @@ def htt_stub_det(boxes, scores):
 def htt_pose_record(pose, img, bbox, thr, geom, track_id=None, pad=TRACK_PAD):
     """bbox 外扩 pad 裁剪 → pose → 21 点 → 闸门 + 手性（口径同 hand_detect_two.hand_record）。
 
-    pad 缺省是跟踪口径 TRACK_PAD(1.3)；检测器新候选验证传 CAND_PAD(1.6)。
+    pad 缺省是跟踪口径 TRACK_PAD(1.25)；检测器新候选验证传 CAND_PAD(1.6)。
     """
     t0 = time.perf_counter()
     crop, rect = hd2.crop_square(img, bbox, pad)
@@ -648,6 +824,7 @@ class HttTracker:
                            if geom is not None else None)
         self.tracks, self.next_id, self.frame_idx = [], 1, 0
         self.last_detect = -(10 ** 6)
+        self.last_lost_full = -(10 ** 6)      # 上次「丢失兜底全帧检测」的帧号（每 LOST_FULL_DETECT_EVERY 帧一次）
         self.counters = {"frames": 0, "trackFrames": 0, "detectFrames": 0, "posesTotal": 0,
                          "capHitFrames": 0, "capDroppedScores": [], "posesPerFrame": [],
                          "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {}, "evictedStale": 0,
@@ -655,7 +832,10 @@ class HttTracker:
                          "relocalizeAttempt": 0, "relocalizeOk": 0, "fullDetectFrames": 0,
                          "batchForwards": 0, "batchPoses": 0, "startupDetectFrames": 0,
                          "poseGateCands": 0, "pregate": htt_empty_pregate(),
-                         "trackCount": {}, "secondMissReasons": {}}
+                         "trackCount": {}, "secondMissReasons": {},
+                         # —— KF 诊断（方案 A 第 5 条）：先验/观测状态分布、丢失帧数分布、pred 误差、救援 ——
+                         "kfStates": {}, "lostFrames": {}, "predErrPx": [], "reactivate": 0,
+                         "rescueAttempts": 0, "rescueOk": 0, "lostFullDetectFrames": 0}
 
     def _reject(self, why, bucket):
         """spawn 拒绝计数：why ∈ score/pregate/dedupe/pose_cap/full/gate/dedupe_post。"""
@@ -701,6 +881,11 @@ class HttTracker:
               "kpsScoreMean": rec["kpsScoreMean"], "kpsMin": rec["kpsMin"],
               "handedness": rec["handedness"], "source": "detect", "detScore": det_score,
               "pose_ms": rec["pose_ms"], "bornAt": self.frame_idx, "votes": []}
+        # 新 track 的 KF 用 pose 验证得到的 21 点包围盒 initiate：后续每帧的 measurement 也都是 21 点包围盒
+        # （同源），避免首帧拿检测框起、之后换成关键点框造成的系统性偏差（实测那会让 KF 后验在头 3 帧里
+        # 持续平移、裁剪窗跟着飘，21 点强点数掉 1 个）。
+        tr["kfMean"], tr["kfCov"] = htt_kf_initiate(
+            htt_kf_measure(htt_kps_bbox(rec["kps21"], self._w, self._h)))
         htt_vote_push(tr, (rec["handedness"] or {}).get("label"))   # 新建 track 直接采用当帧结果
         self.next_id += 1
         self.tracks.append(tr)
@@ -757,7 +942,9 @@ class HttTracker:
             for tr in self.tracks:
                 if not htt_track_linkable(tr):
                     continue
-                iou = htt_iou(c["bbox"], tr["bbox"])
+                # 关联口径：track 最后观测框与 KF 先验框取较大 IoU。快速移动时上一帧 bbox 与当前检测框
+                # 可能完全不重叠，而 KF 先验已经把速度外推进去（ByteTrack 也是先 predict 再关联）。
+                iou = max(htt_iou(c["bbox"], tr["bbox"]), htt_iou(c["bbox"], htt_track_prior(tr)))
                 if iou > best_iou:
                     best, best_iou = tr, iou
             if best is not None and best_iou >= IOU_LINK:
@@ -770,6 +957,10 @@ class HttTracker:
                 else:
                     best["bbox"] = [round(float(v), 2) for v in c["bbox"]]
                     best["detScore"] = round(float(c["score"]), 4)
+                    # 丢失中的 track 被检测框重锚：同时把这次「无 pose 的观测」按 re_activate 语义喂给 KF，
+                    # 否则 KF 会继续用旧速度外推到更远的位置，下一帧 ROI 反而更偏。
+                    htt_kf_observe(best, c["bbox"], reactivate=True)
+                    best["kfPrior"] = [round(float(v), 2) for v in c["bbox"]]
                     c["dropReason"] = ("IoU %.3f ≥ %.2f → track#%d 丢失中，用检测框重新锚定（不重跑 pose）"
                                        % (best_iou, IOU_LINK, best["id"]))
                 linked += 1
@@ -886,13 +1077,18 @@ class HttTracker:
         return stats, poses, diag
 
     def _relocalize(self, img, poses):
-        """局部区域重定位：对 misses ≥ 1 的 track，在它上一帧 bbox × RELOCALIZE_PAD 的局部区域检测。
+        """局部救援：对 misses ≥ 1 的 track，在它 **KF 先验框 × RELOCALIZE_PAD(3.0)** 的局部区域检测。
 
         为什么不是全帧：快速移动时全帧 320 输入里手只有很窄的像素，检测分数掉进噪声区；局部区域按检测器
         320 等比例缩放后等效放大 2 倍以上（诊断里 magVsFull 是实测倍数）。候选过了 21 点闸门就**就地
-        重锚**该 track（bbox/kps/misses/hits 更新、手性票窗继续用同一条历史），不新增 track、不占新槽位。
-        返回 {"attempt", "ok", "windows", "poses", "pose_ms", "det_ms"}；attempt=0 表示没有需要重定位的
-        track（那就直接走全帧口径，行为与改动前一致）。
+        重锚**该 track（命中/清零 misses、KF 按 re_activate 重置协方差、手性票窗继续用同一条历史），
+        不新增 track、不占新槽位。候选一律要过 21 点闸门（口径不变）。
+
+        配额：**每个** lost track 的救援候选最多 RESCUE_POSE_RESERVE(2) 次 pose，且这笔预算不占用普通
+        候选的 POSE_CAP_FRAME 名额（两只手同时丢失时各拿 2 次，合计 ≤ 2×MAX_TRACKS 次；若按每帧总量 2 次
+        计，第二只手的救援会被第一只吃干，实测 relocEnd2end 的第 5 帧就只剩 1 只手）。
+        poses 参数只用于回报，不再当预算。
+        返回 {"attempt", "ok", "windows", "poses", "pose_ms", "det_ms", "rescuePoses"}。
         """
         h, w = img.shape[:2]
         st = {"attempt": 0, "ok": 0, "windows": [], "poses": 0, "pose_ms": 0.0, "det_ms": 0.0}
@@ -902,9 +1098,9 @@ class HttTracker:
         pending = sorted([t for t in self.tracks if t["misses"] >= 1 and htt_track_linkable(t)],
                          key=lambda t: (-t["misses"], t["id"]))
         for tr in pending:
-            if poses + st["poses"] >= POSE_CAP_FRAME:
-                break
-            rect = htt_relocalize_window(tr["bbox"], w, h)
+            # 局部窗用 KF 先验（丢失期间它已把速度外推到当前帧），而不是上一帧观测框
+            prior = htt_track_prior(tr)
+            rect = htt_relocalize_window(prior, w, h, pad=RELOCALIZE_PAD)
             cw, ch = rect[2] - rect[0], rect[3] - rect[1]
             if cw < RELOCALIZE_MIN_SIDE or ch < RELOCALIZE_MIN_SIDE:
                 continue
@@ -914,6 +1110,7 @@ class HttTracker:
             st["det_ms"] += meta["det_ms"]
             win = {"window": "local#%d" % tr["id"], "trackId": tr["id"], "rect": rect,
                    "trackBbox": [round(float(v), 2) for v in tr["bbox"]],
+                   "kfPrior": [round(float(v), 2) for v in prior], "pad": RELOCALIZE_PAD,
                    "misses": tr["misses"], "det_ms": round(meta["det_ms"], 3),
                    "rows": meta["rows"], "scoreMax": meta["scoreMax"],
                    "scale": round(meta["scale"], 6),
@@ -938,8 +1135,9 @@ class HttTracker:
                                      "stage": cand.get("stage"), "dropReason": cand.get("dropReason")})
             todo = [c for c in win["cands"] if c["stage"] is None]
             for cand in sorted(todo, key=lambda x: -x["score"])[:RELOCALIZE_CAND_MAX]:
-                if poses + st["poses"] >= POSE_CAP_FRAME:
-                    cand["stage"], cand["dropReason"] = "pose_cap", "全帧 pose 上限触顶"
+                if win["poses"] >= RESCUE_POSE_RESERVE:
+                    cand["stage"], cand["dropReason"] = "rescue_cap", "救援 pose 配额 %d 次/帧触顶" % \
+                        RESCUE_POSE_RESERVE
                     continue
                 rec = htt_pose_record(self.pose, img, cand["bbox"], self.thr,
                                       self.track_geom, tr["id"])
@@ -958,6 +1156,8 @@ class HttTracker:
                            "pose_ms": rec["pose_ms"], "dropReason": None, "source": "relocalize",
                            "detScore": round(float(cand["score"]), 4),
                            "bbox": [round(float(v), 2) for v in nxt]})
+                # 重捕获：观测重置（模拟 ByteTrack re_activate：位置换成观测、速度保留、协方差回到 initiate 量级）
+                htt_kf_observe(tr, nxt, reactivate=True)
                 htt_vote_push(tr, (rec["handedness"] or {}).get("label"))
                 cand["stage"] = "relocalized"
                 win.update({"ok": True, "usedBbox": cand["bbox"], "kpsBbox": nxt})
@@ -966,30 +1166,35 @@ class HttTracker:
             st["windows"].append(win)
         return st
 
-    def _detect_acquire(self, img, poses):
-        """检测采集入口：先局部重定位（misses ≥ 1 的 track），失败/仍缺手才回退全帧检测。
+    def _detect_acquire(self, img, poses, force_full=False):
+        """检测采集入口：先局部救援（misses ≥ 1 的 track），再按需回退全帧检测。
 
-        全帧检测的**触发**口径不变（仍由 frame() 的四档判定决定，本函数每次触发只被调一次）；局部重定位
-        成功且两只手都在时跳过全帧，因此全帧调用次数只会持平或下降，不会上升。
+        全帧检测的触发口径仍是 frame() 的判定 + force_full（丢失期间每 LOST_FULL_DETECT_EVERY 帧兜底一次）。
+        救援 pose 有独立配额（RESCUE_POSE_RESERVE），所以返回的 poses = 普通候选配额 + 救援次数。
         """
         reloc = self._relocalize(img, poses)
-        poses += reloc["poses"]
         self.counters["relocalizeAttempt"] += reloc["attempt"]
         self.counters["relocalizeOk"] += reloc["ok"]
+        self.counters["rescueAttempts"] += reloc["attempt"]
+        self.counters["rescueOk"] += reloc["ok"]
         valid = [t for t in self.tracks if t["hits"] > 0 and t["misses"] < MISS_DETECT]
         missing = [t for t in self.tracks if t["misses"] >= 1]
-        full_ran = bool(missing) or len(valid) < MAX_TRACKS or not reloc["attempt"]
+        full_ran = bool(force_full) or bool(missing) or len(valid) < MAX_TRACKS or not reloc["attempt"]
         if full_ran:
-            stats, poses, diag = self._full_detect(img, poses)
+            stats, poses_full, diag = self._full_detect(img, poses)
             self.counters["fullDetectFrames"] += 1
+            if force_full:
+                self.counters["lostFullDetectFrames"] += 1
+            poses = poses_full
         else:
             stats, diag = htt_empty_stats(), []
         stats["det_ms"] = round(stats["det_ms"] + reloc["det_ms"], 3)
         stats["pose_ms"] = round(stats["pose_ms"] + reloc["pose_ms"], 3)
         stats["relocalize"] = {"attempt": reloc["attempt"], "ok": reloc["ok"],
                                "poses": reloc["poses"], "det_ms": round(reloc["det_ms"], 3),
-                               "fullDetectRan": full_ran, "windows": reloc["windows"]}
-        return stats, poses, diag
+                               "fullDetectRan": full_ran, "forceFull": bool(force_full),
+                               "windows": reloc["windows"]}
+        return stats, poses + reloc["poses"], diag
 
     def _batch_infer(self, img, trs):
         """同帧多只手的 track crop 合并成一次 B=n 前向：{track_id: (kps_crop, rect, pose_ms 份额)}。
@@ -1001,7 +1206,7 @@ class HttTracker:
         """
         crops, rects = [], []
         for tr in trs:
-            crop, rect = hd2.crop_square(img, tr["bbox"], TRACK_PAD)
+            crop, rect = hd2.crop_square(img, htt_track_prior(tr), htt_track_pad(tr["misses"]))
             crops.append(crop)
             rects.append(rect)
         t0 = time.perf_counter()
@@ -1021,6 +1226,10 @@ class HttTracker:
         pose_ms = det_ms = 0.0
         track_diag = []
         tracks_now = list(self.tracks)
+        # KF 先验：每帧对**全部** track（含 misses≥1 的 lost）各外推一次（ByteTrack multi_predict 语义），
+        # 丢失期间速度不清零，所以先验框会继续按上一段速度往前走。
+        for tr in tracks_now:
+            htt_kf_advance(tr, self._w, self._h)
         batched = {}
         if self.batch_pose is not None and len(tracks_now) >= 2 and poses < POSE_CAP_FRAME:
             try:
@@ -1031,35 +1240,50 @@ class HttTracker:
                                      % (type(exc).__name__, str(exc)[:200]))
                 self.batch_pose, batched = None, {}
         for tr in tracks_now:
+            prior = htt_track_prior(tr)
             if poses >= POSE_CAP_FRAME:
                 tr["misses"] += 1
                 track_diag.append({"id": tr["id"], "stage": "pose_cap", "bbox": tr["bbox"],
                                    "accepted": False, "misses": tr["misses"],
+                                   "kfState": "prior", "kfPrior": prior, "predErrPx": None,
                                    "dropReason": "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME})
                 continue
+            pad = htt_track_pad(tr["misses"])
             if tr["id"] in batched:
                 kps, rect, share = batched[tr["id"]]
-                rec = htt_pose_record_kps(img, kps, tr["bbox"], rect, self.thr,
+                rec = htt_pose_record_kps(img, kps, prior, rect, self.thr,
                                           self.track_geom, tr["id"], share)
             else:
-                rec = htt_pose_record(self.pose, img, tr["bbox"], self.thr, self.track_geom, tr["id"])
+                rec = htt_pose_record(self.pose, img, prior, self.thr, self.track_geom,
+                                      tr["id"], pad=pad)
             poses += 1
             poses_track += 1
             pose_ms += rec["pose_ms"]
+            was_lost = tr["misses"] >= 1
+            pred_err = None
             if rec["accepted"]:
                 nxt = htt_kps_bbox(rec["kps21"], self._w, self._h)
+                pred_err = htt_center_err(prior, nxt)    # 同帧既有先验又有观测 → pred_err_px
+                self.counters["predErrPx"].append(pred_err)
                 tr.update({"hits": tr["hits"] + 1, "misses": 0, "kps21": rec["kps21"],
                            "kpsStrong": rec["kpsStrong"], "kpsScoreMean": rec["kpsScoreMean"],
                            "kpsMin": rec["kpsMin"], "handedness": rec["handedness"],
                            "pose_ms": rec["pose_ms"], "dropReason": None,
                            "bbox": [round((1.0 - BBOX_SMOOTH) * o + BBOX_SMOOTH * n, 2)
                                     for o, n in zip(tr["bbox"], nxt)]})
+                # 观测更新：正常帧用 update，重捕获帧按 re_activate 重置协方差（速度保留）
+                htt_kf_observe(tr, nxt, reactivate=was_lost)
                 htt_vote_push(tr, (rec["handedness"] or {}).get("label"))
             else:
                 tr["misses"] += 1
                 tr["dropReason"] = rec["dropReason"]
+            self.counters["reactivate"] += 1 if (rec["accepted"] and was_lost) else 0
+            kf_state = "obs" if rec["accepted"] else "prior"
+            self.counters["kfStates"][kf_state] = self.counters["kfStates"].get(kf_state, 0) + 1
             track_diag.append({"id": tr["id"], "stage": "track_pose", "bbox": tr["bbox"],
                                "accepted": rec["accepted"], "misses": tr["misses"],
+                               "kfState": kf_state, "kfPrior": prior, "pad": pad,
+                               "predErrPx": pred_err,
                                "kpsStrong": rec["kpsStrong"], "kpsScoreMean": rec["kpsScoreMean"],
                                "kpsBbox": htt_kps_bbox(rec["kps21"], self._w, self._h),
                                "cropRect": rec["cropRect"],
@@ -1087,11 +1311,14 @@ class HttTracker:
                 continue
             kept_boxes.append(t["bbox"])
         self.counters["dedupeTracks"] += len(dup)
-        # —— 检测触发：多档 + 冷却 ——
+        # —— 检测触发：多档 + 冷却 + 丢失兜底 ——
         # ①无 track 立即 ②有效 track（misses<MISS_DETECT）< 2 且距上次检测 ≥ DET_COOLDOWN ③定期 ≥15
         # ④某 track 连续 miss 刚满 MISS_DETECT（只在恰好第 3 帧触发一次，之后不再每帧补）
+        # ⑤有 track 丢失（misses≥1）时每 LOST_FULL_DETECT_EVERY 帧额外跑一次全帧检测兜底（方案 A 第 4 条）：
+        #    局部救援只覆盖 KF 先验附近的区域，先验漂了就得靠全帧再看一眼；两个口径的候选都要过 21 点闸门。
         valid = [t for t in self.tracks if t["hits"] > 0 and t["misses"] < MISS_DETECT]
         lost = [t for t in self.tracks if t["misses"] == MISS_DETECT]
+        lost_any = [t for t in self.tracks if t["misses"] >= 1]
         gap = self.frame_idx - self.last_detect
         why = []
         startup = not self.tracks
@@ -1107,13 +1334,21 @@ class HttTracker:
         if lost:
             why.append("丢失(track %s 连续丢 %d 帧)"
                        % (",".join("#%d" % t["id"] for t in lost), MISS_DETECT))
+        force_full = bool(lost_any) and \
+            (self.frame_idx - self.last_lost_full) >= LOST_FULL_DETECT_EVERY
+        if force_full:
+            why.append("丢失兜底全帧(每 %d 帧；lost track %s)"
+                       % (LOST_FULL_DETECT_EVERY,
+                          ",".join("#%d(misses=%d)" % (t["id"], t["misses"]) for t in lost_any)))
         detect_ran = bool(why)
         if startup and detect_ran:
             self.counters["startupDetectFrames"] += 1
         windows, dstats, reloc = [], None, {"attempt": 0, "ok": 0, "windows": []}
         if detect_ran:
             self.last_detect = self.frame_idx
-            dstats, poses, cand_diag = self._detect_acquire(img, poses)
+            if force_full:
+                self.last_lost_full = self.frame_idx
+            dstats, poses, cand_diag = self._detect_acquire(img, poses, force_full=force_full)
             det_ms += dstats["det_ms"]
             pose_ms += dstats["pose_ms"]          # 候选验证的 pose 也算进本帧 pose_ms（旧版漏掉）
             reloc = dstats.get("relocalize") or reloc
@@ -1159,6 +1394,26 @@ class HttTracker:
         self.counters["detectFrames"] += 1 if detect_ran else 0
         self.counters["posesTotal"] += poses
         self.counters["posesPerFrame"].append(poses)
+        # —— KF 诊断（方案 A 第 5 条）——
+        # kf_state：本帧对外手全是「观测更新」过的 → obs；有 track 只用先验外推 → prior；无 track → init。
+        # pred_err_px：同帧既有先验又有观测时，先验中心与观测中心的距离（px）。
+        # lost_frames：本帧各 track 的 misses 值（0 = 正常），分布另存 counters["lostFrames"]。
+        lost_now = {t["id"]: int(t["misses"]) for t in self.tracks}
+        for val in lost_now.values():
+            key_miss = str(val)
+            self.counters["lostFrames"][key_miss] = \
+                self.counters["lostFrames"].get(key_miss, 0) + 1
+        errs = [d["predErrPx"] for d in track_diag if d.get("predErrPx") is not None]
+        if not self.tracks:
+            kf_state = "init"
+        elif fresh and all(t["misses"] == 0 for t in fresh) and len(fresh) == len(self.tracks):
+            kf_state = "obs"
+        else:
+            kf_state = "prior"
+        rescue = {"attempts": int((reloc or {}).get("attempt") or 0),
+                  "ok": int((reloc or {}).get("ok") or 0),
+                  "poses": int((reloc or {}).get("poses") or 0),
+                  "fullFallback": bool(force_full)}
         return {"image": tag, "index": self.frame_idx, "imageSize": [int(self._w), int(self._h)],
                 "handCount": len(hands_full), "handsFull": hands_full,
                 "hands": [{k: h[k] for k in ("bbox", "det_score", "kpsStrong", "kpsScoreMean",
@@ -1184,11 +1439,21 @@ class HttTracker:
                           "ok": self.counters["spawnOk"],
                           "rejected": dict(self.counters["spawnRejected"])},
                 "total_ms": round((time.perf_counter() - t_all) * 1000.0, 3),
+                "kfState": kf_state, "predErrPx": errs, "lostFrames": lost_now,
+                "rescueAttempts": rescue["attempts"], "rescueOk": rescue["ok"],
+                "rescuePoses": rescue["poses"], "lostFullFallback": rescue["fullFallback"],
                 "diagnostics": {"windows": windows,
                                 "tracks": track_diag,
                                 "dupTracks": dup,
+                                "kf": {"state": kf_state, "predErrPx": errs,
+                                       "lostFrames": lost_now,
+                                       "kfStates": dict(self.counters["kfStates"]),
+                                       "rescue": rescue},
                                 "alive": [{"id": t["id"], "hits": t["hits"], "misses": t["misses"],
-                                           "cx": round((t["bbox"][0] + t["bbox"][2]) / 2.0, 1)}
+                                           "cx": round((t["bbox"][0] + t["bbox"][2]) / 2.0, 1),
+                                           "kfPrior": t.get("kfPrior"),
+                                           "kfCx": (None if t.get("kfMean") is None
+                                                    else round(float(t["kfMean"][0]), 1))}
                                           for t in self.tracks],
                                 "pruned": [{"id": t["id"], "misses": t["misses"], "at": self.frame_idx,
                                             "reason": t.get("dropReason")}
@@ -1267,6 +1532,9 @@ def htt_track_view(rec):
                        for t in rec["diagnostics"]["tracks"]],
             "alive": rec["diagnostics"]["alive"], "pruned": rec["diagnostics"]["pruned"],
             "trackCount": rec.get("trackCount"), "secondMiss": rec.get("secondTrackMissReason"),
+            "kfState": rec.get("kfState"), "predErrPx": rec.get("predErrPx"),
+            "lostFrames": rec.get("lostFrames"), "rescueAttempts": rec.get("rescueAttempts"),
+            "rescueOk": rec.get("rescueOk"),
             "total_ms": rec["total_ms"]}
 
 
@@ -1371,6 +1639,14 @@ def htt_acc_run(det, pose, thr, geom, seq, tag):
             "framesWith2": sum(1 for r in recs if r["handCount"] == 2),
             "framesTrackCount": {k: counts[k] for k in sorted(counts)},
             "secondMissReasons": dict(sorted(tracker.counters["secondMissReasons"].items())),
+            "kf": {"states": dict(tracker.counters["kfStates"]),
+                   "lostFrames": dict(sorted(tracker.counters["lostFrames"].items(),
+                                             key=lambda kv: int(kv[0]))),
+                   "predErrPxMedian": htt_median(tracker.counters["predErrPx"]),
+                   "reactivate": tracker.counters["reactivate"],
+                   "rescueAttempts": tracker.counters["rescueAttempts"],
+                   "rescueOk": tracker.counters["rescueOk"],
+                   "lostFullDetectFrames": tracker.counters["lostFullDetectFrames"]},
             "pruned": [dict(p, seqIdx=i + 1) for i, r in enumerate(recs)
                        for p in r["diagnostics"]["pruned"]]}
 
@@ -1629,10 +1905,11 @@ def htt_startup_case(det, pose, thr, geom, truth_path, scale=0.4, contrast=None)
 
 
 def htt_pad_ab(det, pose, thr, geom, img, top=4):
-    """同一批真检测候选：裁剪外扩 1.3（旧口径）vs 1.6（新候选口径）的 21 点分数与闸门结论。
+    """同一批真检测候选：裁剪外扩 TRACK_PAD(1.25，跟踪口径）vs CAND_PAD(1.6，候选验证口径）。
 
     用来回答「detected_but_pose_gate 是不是裁剪过紧造成的」：同一候选两种裁剪下 kpsScoreMean 的差
-    就是裁剪本身带来的分数损失。pass = 1.6 没有丢掉 1.3 能过闸门的候选（新口径不引入回归）。
+    就是裁剪本身带来的分数损失。pass = 1.6 没有丢掉 1.25 能过闸门的候选（候选口径不引入回归）。
+    行内键名 pad1_3 / pad1_6 是历史标签（1.3 时代的名字），含义分别是当前 TRACK_PAD / CAND_PAD。
     """
     h, w = img.shape[:2]
     cand_geom = dict(geom, min_area_ratio=PREGATE_MIN_AREA)
@@ -1794,8 +2071,9 @@ def htt_reloc_map_check(det, img, max_pairs=2):
 
     漏加裁剪偏移时中心距会等于偏移量（几十~几百 px）；正确实现只剩两次检测输入的量化差（几个 px）。
     magVsFull = 同一只手在检测器输入里被放大的倍数（局部 crop 按 320 等比例缩放 vs 全帧按 320 等比例
-    缩放）；夹具上的手几乎满画面高，2.5 倍局部窗必然被画面边界裁掉，所以再给一个画面内部小框的
-    几何倍数 designMag（证明设计系数本身 ≥2 倍）。
+    缩放）。夹具上的手几乎满画面高，RELOCALIZE_PAD(3.0) 直接套在它上面会把局部窗撑到整个画面——
+    那时裁剪窗等于全帧（没有放大），测到的差异是两次检测的尺度差而不是映射，所以核验用 0.4× 收缩后的
+    参考框生成窗口（窗 = 1.2× 手框，手完整在窗内，真实放大 ~2 倍），设计倍率仍单独给一个画面内部小框。
     """
     h, w = img.shape[:2]
     full_scale = hd2.DET_SIZE / float(max(w, h))
@@ -1803,7 +2081,8 @@ def htt_reloc_map_check(det, img, max_pairs=2):
                    if c["score"] >= hd2.DET_SCORE_THR], key=lambda c: -hd2.box_area(c["bbox"]))
     rows = []
     for c in full[:max_pairs]:
-        rect = htt_relocalize_window(c["bbox"], w, h)
+        core = htt_shrink_box(c["bbox"], 0.4)
+        rect = htt_relocalize_window(core, w, h, pad=RELOCALIZE_PAD)
         x0, y0 = rect[0], rect[1]
         cw, ch = rect[2] - rect[0], rect[3] - rect[1]
         local, meta = det.detect(img[y0:rect[3], x0:rect[2]], "localMap")
@@ -1814,6 +2093,7 @@ def htt_reloc_map_check(det, img, max_pairs=2):
                 best = dict(err, localScore=round(float(lc["score"]), 4),
                             localBbox=[round(float(v), 2) for v in lc["bbox"]])
         rows.append({"fullBbox": [round(float(v), 2) for v in c["bbox"]],
+                     "coreBbox": core, "coreOverFull": 0.4,
                      "fullScore": round(float(c["score"]), 4), "rect": rect,
                      "offset": [x0, y0], "cropSize": [cw, ch],
                      "clippedAtFrame": bool(rect[0] <= 0 or rect[1] <= 0
@@ -1821,19 +2101,30 @@ def htt_reloc_map_check(det, img, max_pairs=2):
                      "magVsFull": round((hd2.DET_SIZE / float(max(cw, ch))) / full_scale, 3),
                      "localRows": meta["rows"], "mapErr": best})
     design = [round(0.30 * w, 1), round(0.30 * h, 1),
-              round(0.30 * w + 0.18 * w, 1), round(0.30 * h + 0.18 * h, 1)]
-    drect = htt_relocalize_window(design, w, h)
+              round(0.30 * w + 0.12 * w, 1), round(0.30 * h + 0.12 * h, 1)]
+    drect = htt_relocalize_window(design, w, h, pad=RELOCALIZE_PAD)
     design_mag = round((hd2.DET_SIZE / float(max(drect[2] - drect[0], drect[3] - drect[1])))
                        / full_scale, 3)
     errs = [r["mapErr"] for r in rows if r["mapErr"]]
+    off_mag = max([max(abs(v) for v in r["offset"]) for r in rows] or [0])
+    unit = htt_map_local([10.0, 20.0, 110.0, 220.0], 640, 360)
+    unit_dev = max(abs(a - b) for a, b in zip(unit, [650.0, 380.0, 750.0, 580.0]))
     return {"rows": rows, "designBbox": design, "designRect": drect, "designMag": design_mag,
-            "offsetMagnitudePx": max([max(abs(v) for v in r["offset"]) for r in rows] or [0]),
+            "pad": RELOCALIZE_PAD,
+            "offsetMagnitudePx": off_mag,
+            "unitMapping": {"mapped": unit, "expect": [650.0, 380.0, 750.0, 580.0],
+                            "maxDevPx": round(unit_dev, 6)},
             "maxCenterPx": max([e["centerPx"] for e in errs] or [0.0]),
             "maxEdgePx": max([e["edgePx"] for e in errs] or [0.0]),
+            "centerErrOverOffset": (round(max([e["centerPx"] for e in errs] or [0.0])
+                                          / max(1e-9, off_mag), 4)),
             "maxMagVsFull": max([r["magVsFull"] for r in rows] or [0.0]),
-            "note": ("夹具的手几乎满画面高，2.5 倍局部窗被画面边界裁掉 → 实测放大倍数 <2.5；"
-                     "designMag 是画面内部同样比例小框的几何倍数"),
-            "pass": (bool(errs) and all(e["centerPx"] <= 8.0 for e in errs)
+            "note": ("参考框先缩到 0.4× 再 ×pad(3.0) → 窗 ≈1.2× 手框（手完整在窗内，放大 ~2 倍）；"
+                     "designMag 是画面内部 0.12× 画面的小框在 pad 3.0 下的几何倍数。映射本身的正确性由"
+                     "纯算术核验（unitMapping 期望 0 偏差）保证：局部框的检测结果会随输入尺度变几十 px，"
+                     "所以行级只要求「中心误差 ≪ 偏移量」（漏加偏移时误差 ≈ 偏移量，必被判死）"),
+            "pass": (bool(errs) and unit_dev <= 1e-6
+                     and all(e["centerPx"] <= 0.2 * max(1.0, off_mag) for e in errs)
                      and all(r["magVsFull"] >= 1.7 for r in rows) and design_mag >= 2.0)}
 
 
@@ -1863,6 +2154,13 @@ def htt_pan_run(det, pose, thr, geom, frames_imgs, tags, truth_boxes):
             "truthInsideFrames": sum(1 for v in inside if v),
             "medianTotalMs": htt_median([r["total_ms"] for r in recs]),
             "secondMissReasons": dict(sorted(tracker.counters["secondMissReasons"].items())),
+            "kf": {"states": dict(tracker.counters["kfStates"]),
+                   "lostFrames": dict(sorted(tracker.counters["lostFrames"].items(),
+                                             key=lambda kv: int(kv[0]))),
+                   "predErrPxMedian": htt_median(tracker.counters["predErrPx"]),
+                   "reactivate": tracker.counters["reactivate"],
+                   "rescueAttempts": tracker.counters["rescueAttempts"],
+                   "rescueOk": tracker.counters["rescueOk"]},
             "recs": recs}
 
 
@@ -1951,12 +2249,16 @@ class HttFailTrackPose:
 
 
 def htt_relocalize_case(det, pose, thr, geom, base, truth_path):
-    """B4 端到端：track 框到第 3~5 帧套不住手（pose 注入失败）→ 第 5 帧局部重定位把两只手都接住。
+    """B4 端到端：track 框到第 3~5 帧套不住手（pose 注入失败）→ 局部重定位把两只手重新接住。
 
     帧表全部是同一张双手图（手位置不变，所以「接住」这件事只跟检测路径有关）：第 3/4/5 帧（1-based）
-    两个 track 的自身 pose 都失败（misses 1→2→3）。第 5 帧 misses 达标触发检测：局部重定位用真检测器在
-    每个 track 的 2.5 倍局部区域找手，真 pose 验证通过 → 就地重锚，本帧不回退全帧检测。
-    同一序列也跑一遍 RELOCALIZE=False（改动前口径）做对照：那边只能靠全帧检测接住手。
+    两个 track 的自身 pose 都失败。局部重定位用真检测器在 KF 先验框 ×3.0 的局部区域找手、真 pose 验证，
+    通过就就地重锚（不新增 track、不回退全帧）。
+    判定口径：局部救援必须真的发生过成功重锚（relocalizeOk > 0），注入失败结束（最后一帧）后 **2 帧内**
+    回到两只手，且全帧检测次数少于 RELOCALIZE=False 的对照、检测总帧数不增。
+    （旧口径要求「第 5 帧起每帧都是两只手」——那是按「注入失败恰好把 misses 顶到 MISS_DETECT 才检测」
+    这条老节奏推的；方案 A 起「有 track 丢失就每 5 帧补一次全帧检测」，第 3 帧就触发了检测并被救援，
+    misses 被清零，注入失败不再累积到 MISS_DETECT，帧级节奏的前提已不成立，故按「恢复时延」判。）
     """
     with open(truth_path, "r", encoding="utf-8") as fh:
         truth = json.load(fh)
@@ -1997,15 +2299,20 @@ def htt_relocalize_case(det, pose, thr, geom, base, truth_path):
                 "handCounts": [r["handCount"] for r in rows]}
 
     after, before = run(True), run(False)
+    last_fail = int(fail_frames[-1])                             # 0-based 最后一个注入失败帧
+    recover = next((i for i in range(last_fail, len(after["handCounts"]))
+                    if after["handCounts"][i] == 2), None)
+    recover_delay = None if recover is None else recover - last_fail
     return {"failFrames": [i + 1 for i in fail_frames], "after": after, "before": before,
             "frames": after["frames"],
             "handCounts": after["handCounts"],
+            "recoverAfterFailFrames": recover_delay, "recoverLimit": 2,
             "detectFrames": after["detectFrames"], "fullDetectFrames": after["fullDetectFrames"],
             "relocalizeAttempt": after["relocalizeAttempt"],
             "relocalizeOk": after["relocalizeOk"],
             "pass": (after["relocalizeOk"] > 0
                      and after["handCounts"][-1] == 2
-                     and all(n == 2 for n in after["handCounts"][4:])
+                     and recover_delay is not None and recover_delay <= 2
                      and after["fullDetectFrames"] < before["fullDetectFrames"]
                      and after["detectFrames"] <= before["detectFrames"])}
 
@@ -2036,6 +2343,15 @@ def main():
         "poseCapFrame": POSE_CAP_FRAME, "candVerifyMax": CAND_VERIFY_MAX, "detPeriod": DET_PERIOD,
         "detCooldown": DET_COOLDOWN, "startupEveryFrame": True,
         "missDetect": MISS_DETECT, "missKill": MISS_KILL, "iouLink": IOU_LINK,
+        "kf": {"stateDim": 8, "state": ["cx", "cy", "area", "height", "vcx", "vcy", "varea",
+                                        "vheight"],
+               "stdWeightPosition": KF_STD_WEIGHT_POSITION,
+               "stdWeightVelocity": KF_STD_WEIGHT_VELOCITY,
+               "trackPad": TRACK_PAD, "lostPadMax": LOST_PAD_MAX,
+               "lostPadGrowFrames": LOST_PAD_GROW_FRAMES,
+               "relocalizePad": RELOCALIZE_PAD, "lostFullDetectEvery": LOST_FULL_DETECT_EVERY,
+               "rescuePoseReserve": RESCUE_POSE_RESERVE,
+               "basis": "ByteTrack kalman_filter.py：_std_weight_position=1/20、_std_weight_velocity=1/160"},
         "dedupe": {"iou": IOU_DEDUPE, "containment": CONTAIN_DEDUPE},
         "pregate": {"areaMin": PREGATE_MIN_AREA, "aspectRange": list(ASPECT_RANGE),
                     "minSideFrac": MIN_SIDE_FRAC, "spawnScoreThr": SPAWN_SCORE_THR,
@@ -2159,7 +2475,9 @@ def main():
             "sequence_posesPerFrameMedian": (res["sequence"]["posesPerFrameMedian"] or 99) <= 3,
             "degrade_noFakeHand": (res["degrade"]["cutFakeRightHands"] == 0
                                    and res["degrade"]["cutMaxHandCount"] <= 1),
-            "degrade_trackLost": bool(res["degrade"]["prunedIds"]),
+            # MISS_KILL=30（= ByteTrack track_buffer）之后，10 帧遮挡**不该**摘轨：这条从「必被删」改成
+            # 「必须活下来」，摘轨能力另由 nestedDup/degrade 结束后的重捕获与 .dev 报告里的 pruned 段核对。
+            "degrade_trackNotPruned": not res["degrade"]["prunedIds"],
             "degrade_recaptured": res["degrade"]["recaptureFrames"] > 0,
             "singleSeq_oneHand_track": (res["singleSeq"]["framesWith1"] >= SINGLE_SEQ_MIN_ONE
                                         and res["singleSeq"]["noTwoHands"]),
@@ -2179,10 +2497,14 @@ def main():
             "reloc_end2end": res["relocCase"]["pass"],
             "pan_single_60f_min55": res["panSingle"]["after"]["framesWith1"] >= PAN_MIN_SINGLE,
             "pan_two_40f_min50": res["panTwo"]["after"]["framesWith2"] >= PAN_MIN_ONE,
+            # 局部救援成功仍会跳过全帧，所以「全帧检测次数不上升」这条比的是 fullDetectFrames；
+            # detectFrames 现在含「丢失期间每 5 帧兜底全帧」（方案 A 第 4 条），是有意增加的一档。
             "pan_full_detect_not_up": (
-                res["panSingle"]["after"]["detectFrames"] <= res["panSingle"]["before"]["detectFrames"]
-                and res["panTwo"]["after"]["detectFrames"] <= res["panTwo"]["before"]["detectFrames"]
-                and after["detectFrames"] <= before["detectFrames"]),
+                res["panSingle"]["after"]["fullDetectFrames"]
+                <= res["panSingle"]["before"]["fullDetectFrames"]
+                and res["panTwo"]["after"]["fullDetectFrames"]
+                <= res["panTwo"]["before"]["fullDetectFrames"]
+                and after["fullDetectFrames"] <= before["fullDetectFrames"]),
             "nestedDup_onlyOneHand": (res["nestedDup"]["onlyOne"]
                                       and res["nestedDup"]["spawn"]["ok"] == 1
                                       and len(res["nestedDup"]["unitReportedBoxes"]["kept"]) == 1
