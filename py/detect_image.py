@@ -106,22 +106,37 @@ def letterbox(img_rgb):
     """纯 Pillow letterbox 到 INPUT_SIZE 正方形，返回 RGB uint8 画布与反变换参数。
 
     四边补边量为 0 时（正方形 crop 的常见情形）直接返回 resize 结果，不建 np.zeros 画布也不做整块赋值。
-    试过的三条更激进的路都不划算，实测记在 py/smoke_perf.py 的 steps_ms / blob_ablation：
-      · Image.frombuffer 换成 fromarray（想省掉输入拷贝）：Pillow 的 RGB raw 通路仍会复制，
-        letterboxFull 2.59ms vs fromarray 0.57 + resize 1.91 = 2.49ms，反而更慢，故留 fromarray；
-      · cv2 重采样替代 Pillow：见 CV2_* 常量注释（等价保真度下不比 PIL 快）；
-      · cv2.dnn.blobFromImage 融合（连 resize 一起做）：它内部只会 INTER_LINEAR 无抗锯齿重采样，
-        21 点偏 5.9~16px；补方形再 blob 同样偏，越 1px 硬线，故不落地（归一化段仍可用它，但实测比
-        canvas_to_nchw 慢 0.78ms/帧，见 blob_ablation / pre_batch_ab）。
-    本函数（PIL 三角滤波重采样）实测占整帧预处理的 88%~95%，是预处理唯一的真实大头。
+    逐步骤实测（py/smoke_perf.py 的 steps_ms_sets，752/745/605/557/639 五张真实 crop，30 次取中位）：
+    letterbox 2.1~2.7ms，其中 **PIL resize 1.6~2.0ms（占 76%~79%）**、crop→PIL 的拷贝 0.22~0.25ms
+    （约 10%，ascontiguousarray + frombuffer 只拷一次；旧 Image.fromarray 是 tobytes + 内部再拷一次，
+    0.38~0.53ms）、np.asarray(196KB) 0.05ms、补边画布 0.003ms（正方形 crop 不走补边）。
+    所以热点就是 Pillow 的三角滤波重采样本身，不是 numpy↔PIL 的边界拷贝。
+    换掉它的 10 个候选全部越 1px 硬线（kpsDevPx，见 resize_lab）：cv2.INTER_LINEAR 0.13ms 但偏 16.0px；
+    cv2.INTER_AREA 1.79ms 偏 5.8px；box3⊛AREA 偏 2.9px；triangle 预算子⊛INTER_LINEAR 1.05ms 偏 2.9px；
+    Pillow reducing_gap 1.4（reduce(2)+resize）1.8ms 偏 2.9px。原因是 PIL 下采样=三角滤波（支撑随缩放比
+    展宽到 2f），任何等价的近似都带来 ±1~3 灰阶的画布差，而 SimCC 有一个关键点的相邻 bin 几乎并列，
+    1 灰阶就够它跳 2 个 bin（= 2.94px）。唯一守住 1px 的加速口径是**并发**（见 letterbox_many）。
+    这里只做两件不改变任何一个像素的事：crop→PIL 换 frombuffer（少一次拷贝，画布逐位相同），
+    补边量为 0 时跳过画布分配。
     """
+    return _letterbox_impl(img_rgb)
+
+
+def _letterbox_impl(img_rgb):
+    """letterbox 的真实现（letterbox_many 直接调它，避免被计时补丁重复计数）。"""
     import numpy as np
     from PIL import Image
 
-    h, w = img_rgb.shape[:2]
+    arr = img_rgb
+    h, w = arr.shape[:2]
     scale = min(INPUT_SIZE / w, INPUT_SIZE / h)
     nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
-    resized = np.asarray(Image.fromarray(img_rgb).resize((nw, nh), Image.Resampling.BILINEAR))
+    src = np.ascontiguousarray(arr)
+    if src.ndim == 3 and src.shape[2] == 3:
+        im = Image.frombuffer("RGB", (w, h), src, "raw", "RGB", 0, 1)
+    else:                                            # 非三通道输入走通用路径（仓库内不出现，保留兜底）
+        im = Image.fromarray(src)
+    resized = np.asarray(im.resize((nw, nh), Image.Resampling.BILINEAR))
     pad_x, pad_y = (INPUT_SIZE - nw) // 2, (INPUT_SIZE - nh) // 2
     right, bottom = INPUT_SIZE - nw - pad_x, INPUT_SIZE - nh - pad_y
     if pad_x or pad_y or right or bottom:
@@ -132,6 +147,44 @@ def letterbox(img_rgb):
     return canvas, {"scale": scale, "padX": int(pad_x), "padY": int(pad_y),
                     "resized": [int(nw), int(nh)], "orig": [int(w), int(h)],
                     "resize": "PIL.BILINEAR"}
+
+
+# 常驻线程池：只在真有 2 张 crop 时才建，进程内复用（每帧新建线程池会吃掉并发收益的一半）。
+_LB_POOL = None
+_LB_POOL_SIZE = 0
+
+
+def letterbox_many(crops, workers=2):
+    """多张 crop 的 letterbox：≥2 张时并发，逐像素与串行完全一致（实测画布 bitIdentical=True）。
+
+    为什么并发而不是换实现：Pillow 的三角滤波重采样会释放 GIL，两张 crop 各自独立 → 2 线程实测
+    letterbox 4.5~5.1ms→3.4~3.9ms（逐帧在真实管线里量的；背靠背循环量更快，见 smoke_perf 的
+    thread_letterbox / gil_lab：16 核上 2 路 1.3~1.9×、4 路 2.2~2.4×）。而任何「换重采样实现」的候选
+    都让 21 点偏 2.9~16px（见 letterbox 注释与 smoke_perf.resize_lab），越 1px 硬线，所以这里一个像素
+    都不动，只把两件事同时做。第 0 张留在**调用线程**自己算，只有其余交给线程池：线程池唤醒在
+    Windows 上有 0.3~0.8ms 延迟，调用线程本来就醒着，让它干活可以把这段延迟摊掉。
+    单张 crop 时纯串行，不进池（单手帧不受影响）。
+    """
+    items = list(crops)
+    if len(items) < 2 or workers < 2:
+        return [_letterbox_impl(c) for c in items]
+    pool = _lb_pool(max(2, min(int(workers), len(items))))
+    pending = [pool.submit(_letterbox_impl, c) for c in items[1:]]
+    out = [_letterbox_impl(items[0])]
+    out.extend(f.result() for f in pending)
+    return out
+
+
+def _lb_pool(workers):
+    """按需建常驻 ThreadPoolExecutor；并发度变化时重建（本仓库只用 2）。"""
+    global _LB_POOL, _LB_POOL_SIZE
+    if _LB_POOL is None or _LB_POOL_SIZE != int(workers):
+        from concurrent.futures import ThreadPoolExecutor
+
+        _LB_POOL = ThreadPoolExecutor(max_workers=int(workers),
+                                      thread_name_prefix="detect_image.lb")
+        _LB_POOL_SIZE = int(workers)
+    return _LB_POOL
 
 
 # —— cv2 letterbox 的重采样口径：复现 PIL.BILINEAR 的滤波相位 ——

@@ -503,11 +503,12 @@ class HttBatchPose:
     """同帧多只手的 crop 合并成一次 B=n 前向（动态引擎），并把 SimCC 解码向量化。
 
     B=1 1.41 / B=2 1.54 / B=4 1.84ms（动态 fp16 引擎实测，见 py/engines/batch_probe_report.json）：
-    两只手各跑一次静态前向要 2×1.39ms，合并成 B=2 只花 1.54ms。预处理默认走
-    detect_image.letterbox_cv2（cv2.blur 预滤 + INTER_AREA，与 PIL 版同相位，见 CV2_PREFILTER 注释），
-    cv2_preprocess=False 时回落到 PIL。infer_batch 的输入是 crop 列表，输出逐手 (21,3) crop 像素坐标；
-    闸门/手性不在这里做。归一化+CHW 重排走 detect_image.canvas_to_nchw（单次乘加写进预分配缓冲），
-    实测它已不在瓶颈上（letterbox 5.35ms vs 归一化噪声量级，见 py/smoke_perf.py 的 pre_batch_ab）。
+    两只手各跑一次静态前向要 2×1.39ms，合并成 B=2 只花 1.54ms。预处理按 BATCH_PREPROCESS 选实现
+    （缺省 pil = detect_image.letterbox；cv2 只是对照口径，见 CV2_PREFILTER 注释）。infer_batch 的输入
+    是 crop 列表，输出逐手 (21,3) crop 像素坐标；闸门/手性不在这里做。归一化+CHW 重排走
+    detect_image.canvas_to_nchw（单次乘加写进预分配缓冲），实测它已不在瓶颈上（letterbox 占预处理
+    96%+，见 py/smoke_perf.py 的 pre_batch_ab）。两张大头是 letterbox，所以 PIL 路径用
+    detect_image.letterbox_many 把两张 crop 的 resize 并发跑（逐像素与串行完全相同）。
     """
 
     def __init__(self, engine=None, batch=BATCH_POSE_MAX, cv2_preprocess=True):
@@ -529,11 +530,12 @@ class HttBatchPose:
     def infer_batch(self, crops):
         """crops: [RGB uint8 crop] → (n,21,3) float32，行序与 crops 一致（1 ≤ n ≤ batch）。
 
-        预处理拆两段：逐张 PIL letterbox（几何，scale/padX/padY 仍是原公式）+ 逐张 canvas_to_nchw 写进
+        预处理拆两段：letterbox（几何，scale/padX/padY 仍是原公式）+ 逐张 canvas_to_nchw 写进
         预分配的 (batch,3,256,256) NCHW 缓冲（单次乘加 out = canvas*(1/std) + (-mean/std)，不再每帧分配
-        astype/sub/div 三个大临时数组）。两张 crop 的完整预处理实测 5.31ms，其中 letterbox 5.35ms、
-        归一化占噪声量级——归一化已经不是瓶颈，所以这里不做任何融合花活（cv2.dnn.blobFromImages 的
-        融合版数值相同但慢 0.78ms/帧，见 py/smoke_perf.py 的 pre_batch_ab）。不足 n<batch 时把最后一行
+        astype/sub/div 三个大临时数组）。预处理里 letterbox 占 96%+（PIL resize 是唯一守住 ≤1px 的
+        重采样实现，见 detect_image.letterbox 注释），所以 PIL 路径走 detect_image.letterbox_many：
+        ≥2 张 crop 时把 resize 放进常驻线程池并发，画布与串行逐位相同（py/smoke_perf 的
+        thread_letterbox.bitIdentical=true）。不足 n<batch 时把最后一行
         的**归一化结果整行复制**到剩余行（同一个 crop 的采信结果与真 B=1 逐位一致，见
         py/engines/batch_probe_parity.json）——不重复做 letterbox/归一化，单手帧因此省掉一次完整预处理。
         """
@@ -544,10 +546,12 @@ class HttBatchPose:
             raise ValueError("infer_batch 一次最多 %d 张，收到 %d" % (self.batch, n))
         if self._in_buf is None:
             self._in_buf = np.empty((self.batch, 3, di.INPUT_SIZE, di.INPUT_SIZE), np.float32)
-        tfs = []
-        for i, crop in enumerate(crops):
-            canvas, tf = self.letterbox(crop)
-            tfs.append(tf)
+        # 两张 crop 的 letterbox 走常驻线程池并发（PIL 重采样放 GIL，逐像素与串行完全相同）：
+        # 单张 crop 时不进池。cv2 对照路径仍是单线程逐张（那只是 row 级开关，不参与现网默认）。
+        outs = ([self.letterbox(c) for c in crops] if self.cv2_preprocess
+                else di.letterbox_many(crops))
+        tfs = [tf for _, tf in outs]
+        for i, (canvas, _) in enumerate(outs):
             di.canvas_to_nchw(canvas, self._in_buf[i], self._inv_b, self._bias_b)
         for i in range(n, self.batch):
             self._in_buf[i] = self._in_buf[n - 1]

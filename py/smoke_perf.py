@@ -20,8 +20,18 @@ crop / 预处理(letterbox+归一化) / H2D / forward / D2H / SimCC 解码 / gat
     补边值 / dtype 归一化顺序，每项单独给画布 maxDiff 与 21 点偏差 px，并给出根因结论；
   · decode_parity：B=2 一次前向的批量解码 vs 逐手串行，逐点最大偏差 px；
   · normalize_probe：归一化+转置四种写法的耗时与数值一致性（含现网 fused 乘加写法）；
+  · steps_ms_sets：**预处理逐步骤定位**（每张真实 crop 重复 30 次取中位，按夹具分组：仓库双手图 /
+    .dev 双手图 / 单手图）——letterbox 内部拆成 fromarray、ascontiguousarray+tobytes、PIL resize、
+    np.asarray、补边画布，归一化拆成 astype / HWC→CHW / 单次乘加；结论是 **PIL resize 占 letterbox
+    的 76%~79%（752 crop 1.6~2.0ms）**，fromarray/PIL↔numpy 边界只占 18%，补边 0.003ms；
+  · resize_lab / resize_lab_dev：12 个 resize 变体（Pillow reducing_gap/reduce、cv2 INTER_AREA/
+    INTER_LINEAR/三角预算子/两段金字塔/两轴分解/float32 面积）逐项给单张耗时 + 21 点偏差 px，
+    唯一守住 ≤1px 的是「原样 PIL 三角滤波」与「frombuffer 少一次拷贝」（后者画布逐位相同）；
+  · gil_lab / channel_lab / thread_letterbox：Pillow 重采样是否放 GIL（16 核实测 2 路 1.3~1.9×、
+    4 路 2.2~2.4×）、按通道拆成 3 张 L 图并行（画布逐位相同但 L 单通道 resize 比 RGB 3 通道还慢，
+    不划算）、以及现网 di.letterbox_many 的并发耗时与逐位一致性；
   · 显存分配：会话构造期 cudaMalloc 次数 + 运行期 0 次（包住 cudart 的计数器），输出主机缓冲分配次数。
-明细写 .dev/smoke_perf_report.json，末行 JSON 是同一份结论的紧凑版。
+明细写 .dev/smoke_perf_report.json，末行 JSON 是同一份结论的紧凑版（profile 段是预处理热点结论）。
 """
 import json
 import os
@@ -64,10 +74,12 @@ SP_VARIANTS = (
 )
 ACC = {}                                                 # 分段累计器：key → 毫秒
 PATCHES = []
+ACC_LOCK = __import__("threading").Lock()                # letterbox 走线程池，累计必须串行
 
 
 def sp_add(key, ms):
-    ACC[key] = ACC.get(key, 0.0) + ms
+    with ACC_LOCK:
+        ACC[key] = ACC.get(key, 0.0) + ms
 
 
 def sp_patch(owner, name, key):
@@ -95,6 +107,7 @@ def sp_patch_all():
         sp_patch(hd2, "crop_square", "crop"),
         sp_patch(hd2.Detector, "detect", "detect"),
         sp_patch(di, "letterbox", "letterbox"),
+        sp_patch(di, "letterbox_many", "letterbox"),   # 批量路径按批计时（letterbox_many 内部不调 letterbox）
         sp_patch(di, "letterbox_cv2", "letterbox"),
         sp_patch(di, "decode_kps_batch", "decode"),
         sp_patch(di, "gate_metrics", "gate"),
@@ -730,36 +743,180 @@ def sp_norm_probe(crops, reps=30):
             "canvases": n}
 
 
-def sp_steps(crops, reps=20):
-    """预处理各步骤单独计时（ms/次，3 张真实 crop 取中位）：定位开销到底花在哪个动作上。"""
+def sp_steps(crop_sets, reps=30):
+    """一次 pose 的预处理拆成 8 个动作逐步骤计时（ms/次，每张 crop 重复 reps 次取中位）。
+
+    目标是回答「PIL letterbox 的 2.4ms 到底花在哪一步」，所以把 letterbox 内部（fromarray / resize /
+    asarray / 补边）与归一化（astype / 乘加 / HWC→CHW）拆开单独计时，另外给出「只 resize 不 asarray」
+    与「ascontiguousarray 后再 fromarray」两个对照，用来分辨时间到底在 Pillow 的 C 重采样上还是在
+    numpy↔PIL 的边界拷贝上。每个动作的输入与真实现完全一致（同一批真实 crop、同一个 PIL Image 对象）。
+    """
     from PIL import Image
 
-    can = [di.letterbox_cv2(c)[0] for c in crops]
+    size = di.INPUT_SIZE
     inv_b, bias_b = di.norm_coeffs(hd2.POSE_MEAN, hd2.POSE_STD)
-    buf = np.empty((3, di.INPUT_SIZE, di.INPUT_SIZE), np.float32)
     rows = {}
-    for i, crop in enumerate(crops):
-        im = Image.fromarray(crop)
-        rows[i] = {
-            "letterboxFull": sp_timeit(lambda c=crop: di.letterbox(c), reps),
-            "pilResizeOnly": sp_timeit(lambda im=im: np.asarray(
-                im.resize((di.INPUT_SIZE, di.INPUT_SIZE), Image.Resampling.BILINEAR)), reps),
-            "fromArrayInput": sp_timeit(lambda c=crop: Image.fromarray(c), reps),
-            "zerosCanvas": sp_timeit(lambda: np.zeros((di.INPUT_SIZE, di.INPUT_SIZE, 3), np.uint8),
-                                     reps),
-            "normSubDivContig": sp_timeit(
-                lambda c=can[i]: np.ascontiguousarray(
-                    np.transpose((c.astype(np.float32) - hd2.POSE_MEAN) / hd2.POSE_STD, (2, 0, 1))),
-                reps),
-            "normFusedMulAdd": sp_timeit(lambda c=can[i]: di.canvas_to_nchw(c, buf, inv_b, bias_b),
-                                         reps),
-            "cv2Blur3": sp_timeit(lambda c=crop: di._cv2().blur(np.ascontiguousarray(c), (3, 3)),
-                                  reps),
-            "cv2Area": sp_timeit(lambda c=crop: di._cv2().resize(
-                np.ascontiguousarray(c), (di.INPUT_SIZE, di.INPUT_SIZE),
-                interpolation=di._cv2().INTER_AREA), reps),
-        }
-    return {k: sp_med([rows[i][k] for i in rows]) for k in rows[0]}
+    for name, crops in crop_sets.items():
+        can = [di.letterbox_cv2(c)[0] for c in crops]
+        buf = np.empty((3, size, size), np.float32)
+        per = {}
+        for i, crop in enumerate(crops):
+            im = Image.fromarray(crop)
+            cont = np.ascontiguousarray(crop)
+            per[i] = {
+                "letterboxFull": sp_timeit(lambda c=crop: di.letterbox(c), reps),
+                "numpySliceCrop": sp_timeit(lambda c=crop: c[:, :], reps),
+                "fromArrayInput": sp_timeit(lambda c=crop: Image.fromarray(c), reps),
+                "fromArrayContig": sp_timeit(lambda a=cont: Image.fromarray(a), reps),
+                "toBytesCrop": sp_timeit(lambda a=cont: a.tobytes(), reps),
+                "convertRGB": sp_timeit(lambda im=im: im.convert("RGB"), reps),
+                "resizeOnly": sp_timeit(lambda im=im: im.resize((size, size),
+                                                               Image.Resampling.BILINEAR), reps),
+                "pilResizeOnly": sp_timeit(lambda im=im: np.asarray(
+                    im.resize((size, size), Image.Resampling.BILINEAR)), reps),
+                "asarrayOnly": sp_timeit(lambda im=im: np.asarray(im), reps),
+                "zerosCanvas": sp_timeit(lambda: np.zeros((size, size, 3), np.uint8), reps),
+                "pillowReduce2": sp_timeit(lambda im=im: im.reduce(2), reps),
+                "normSubDivContig": sp_timeit(
+                    lambda c=can[i]: np.ascontiguousarray(
+                        np.transpose((c.astype(np.float32) - hd2.POSE_MEAN) / hd2.POSE_STD,
+                                     (2, 0, 1))), reps),
+                "float32Cast": sp_timeit(lambda c=can[i]: c.astype(np.float32), reps),
+                "hwc2chw": sp_timeit(lambda c=can[i]: np.ascontiguousarray(
+                    c.transpose(2, 0, 1)), reps),
+                "normFusedMulAdd": sp_timeit(lambda c=can[i]: di.canvas_to_nchw(c, buf, inv_b, bias_b),
+                                             reps),
+                "cv2Blur3": sp_timeit(lambda c=cont: di._cv2().blur(c, (3, 3)), reps),
+                "cv2Area": sp_timeit(lambda c=cont: di._cv2().resize(
+                    c, (size, size), interpolation=di._cv2().INTER_AREA), reps),
+                "cv2Linear": sp_timeit(lambda c=cont: di._cv2().resize(
+                    c, (size, size), interpolation=di._cv2().INTER_LINEAR), reps),
+            }
+        keys = list(per[0])
+        rows[name] = {k: sp_med([per[i][k] for i in per]) for k in keys}
+        rows[name]["origSizes"] = [list(map(int, c.shape[:2])) for c in crops]
+    return rows
+
+
+def sp_crop_lab(pairs, reps=30):
+    """numpy 切片裁剪（含贴边补灰画布路径）单独计时：crop 段是不是也在 letterbox 之外另花一份钱。"""
+    return sp_med([sp_timeit(lambda img=im, b=bb: hd2.crop_square(img, b, htt.TRACK_PAD), reps)
+                   for im, bb in pairs])
+
+
+def sp_resize_lab(crops, pose, reps=30):
+    """resize 变体实验：每个变体都产出 256×256 uint8 画布（几何与 letterbox 相同），
+    比画布逐像素差、21 关键点偏差 px 与单张耗时 ms。硬线 = kpsDevPx ≤ 1.0（= SimCC argmax 全部不变）。
+
+    分类：Pillow 自身的加速路径（reducing_gap / reduce 两步）与 cv2 重采样族（面积/线性/两段金字塔）。
+    凡 kpsDevPx > 1.0 的一律不落地，不管它多快。
+    """
+    cv2 = di._cv2()
+    size = di.INPUT_SIZE
+    refs = [di.letterbox(c) for c in crops]
+    ref_kps = [sp_kps(pose, sp_tensor(cv), tf) for cv, tf in refs]
+
+    def pil_resize(arr, gap=None, reduce=None):
+        im = Image.fromarray(arr)
+        if reduce:
+            im = im.reduce(int(reduce))
+        if gap is None:
+            return np.asarray(im.resize((size, size), Image.Resampling.BILINEAR))
+        return np.asarray(im.resize((size, size), Image.Resampling.BILINEAR, reducing_gap=gap))
+
+    def cv2_two_stage(arr, mid):
+        c = np.ascontiguousarray(arr)
+        h1 = cv2.resize(c, (mid, mid), interpolation=cv2.INTER_AREA)
+        return cv2.resize(h1, (size, size), interpolation=cv2.INTER_AREA)
+
+    def cv2_axis(arr):
+        c = np.ascontiguousarray(arr)
+        h = cv2.resize(c, (size, c.shape[0]), interpolation=cv2.INTER_AREA)
+        return cv2.resize(h, (size, size), interpolation=cv2.INTER_AREA)
+
+    def cv2_area_f32(arr):
+        c = np.ascontiguousarray(arr).astype(np.float32)
+        r = cv2.resize(c, (size, size), interpolation=cv2.INTER_AREA)
+        return np.clip(r + 0.5, 0, 255).astype(np.uint8)
+
+    def pil_frombuffer(arr):
+        """省掉 Image.fromarray 的一次多余拷贝：ascontiguousarray(视图) + frombuffer（零拷贝映射）。"""
+        c = np.ascontiguousarray(arr)
+        im = Image.frombuffer("RGB", (c.shape[1], c.shape[0]), c, "raw", "RGB", 0, 1)
+        return np.asarray(im.resize((size, size), Image.Resampling.BILINEAR))
+
+    variants = (
+        ("pilBase", lambda a: pil_resize(a)),
+        ("pilFromBuffer", pil_frombuffer),
+        ("pilGap1p4", lambda a: pil_resize(a, gap=1.4)),
+        ("pilGap1p0", lambda a: pil_resize(a, gap=1.0)),
+        ("pilReduce2Then", lambda a: pil_resize(a, reduce=2)),
+        ("pilReduce3Then", lambda a: pil_resize(a, reduce=3)),
+        ("cv2Area", lambda a: di.letterbox_cv2(a, downscale="INTER_AREA", prefilter="none")[0]),
+        ("cv2Linear", lambda a: di.letterbox_cv2(a, downscale="INTER_LINEAR", prefilter="none")[0]),
+        ("cv2Tri5Linear", lambda a: di.letterbox_cv2(a, downscale="INTER_LINEAR",
+                                                     prefilter="tri5")[0]),
+        ("cv2AreaHalf", lambda a: cv2_two_stage(a, size * 2)),
+        ("cv2AxisArea", cv2_axis),
+        ("cv2AreaF32", cv2_area_f32),
+    )
+    out = {}
+    for tag, fn in variants:
+        row = {"ms": [], "maxDiff": 0, "diffPx": 0, "diffGt1": 0, "kpsDevPx": 0.0}
+        for i, crop in enumerate(crops):
+            try:
+                canvas = fn(crop)
+            except Exception as exc:                       # noqa: BLE001 - 变体失败要原文上报
+                row["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+                break
+            d = sp_canvas_px(refs[i][0], canvas)
+            row["maxDiff"] = max(row["maxDiff"], d["maxDiff"])
+            row["diffPx"] += d["diffPx"]
+            row["diffGt1"] += d["diffGt1"]
+            kp = sp_kps(pose, sp_tensor(canvas), refs[i][1])
+            row["kpsDevPx"] = max(row["kpsDevPx"], sp_dev_px(ref_kps[i], kp))
+            row["ms"].append(sp_timeit(lambda a=crop, f=fn: f(a), reps))
+        row["ms"] = sp_med(row["ms"])
+        row["bitEqual"] = row["maxDiff"] == 0
+        row["within1px"] = row["kpsDevPx"] <= 1.0
+        out[tag] = row
+    ok = [t for t in out if out[t].get("within1px")]
+    best = min(ok, key=lambda t: out[t]["ms"]) if ok else None
+    return {"crops": [list(map(int, r[0].shape[:2])) for r in refs], "variants": out,
+            "kpHardLine": "≤1px（SimCC 半 bin = 1/(2*scale)，752px crop 上 1.47px）",
+            "kpsOk": ok, "fastestWithin1px": best}
+
+
+def sp_gil_lab(crops, reps=30):
+    """Pillow 的 resize 到底有没有放 GIL：同一批 crop 串行 vs 两线程（各自独立），再给单图双线程。"""
+    import threading
+
+    def run(worker, jobs):
+        t0 = time.perf_counter()
+        ths = [threading.Thread(target=worker, args=(j,)) for j in jobs]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        return (time.perf_counter() - t0) * 1000.0
+
+    def seq_resizes(imgs):
+        for im in imgs:
+            np.asarray(im.resize((di.INPUT_SIZE, di.INPUT_SIZE), Image.Resampling.BILINEAR))
+
+    imgs = [Image.fromarray(c) for c in crops]
+    imgs4 = (imgs * (1 + 3 // len(imgs)))[:4]
+
+    def worker_one(im):
+        np.asarray(im.resize((di.INPUT_SIZE, di.INPUT_SIZE), Image.Resampling.BILINEAR))
+
+    seq2 = sp_timeit(lambda: seq_resizes(imgs), reps)
+    seq4 = sp_timeit(lambda: seq_resizes(imgs4), reps)
+    th2 = sp_timeit(lambda: run(worker_one, imgs), reps)
+    th4 = sp_timeit(lambda: run(worker_one, imgs4), reps)
+    return {"crops": len(imgs), "seqMs": seq2, "seq4Ms": seq4, "threadMs": th2, "thread4Ms": th4,
+            "speedup": round(seq2 / max(1e-9, th2), 3),
+            "speedup4": round(seq4 / max(1e-9, th4), 3), "cpuCount": os.cpu_count()}
 
 
 def sp_before(det, pose, thr, geom, img, probe):
@@ -794,6 +951,73 @@ def sp_after(det, pose, thr, geom, img, batch, probe):
     out["hostAllocPerForward"] = round(batch.sess.perf["hostAlloc"]
                                        / max(1, batch.sess.perf["forwardCalls"]), 3)
     return out
+
+
+def sp_profile_summary(res):
+    """预处理热点的紧凑结论：letterbox 内部哪一步占大头、resize 变体里谁最快且守住 1px。"""
+    s, lab, lab_dev = res["steps_ms"], res["resize_lab"], res.get("resize_lab_dev") or {}
+    lb = s["letterboxFull"]
+    order = sorted(((v, k) for k, v in s.items()), reverse=True)
+    return {"letterboxFullMs": lb, "resizeOnlyMs": s["pilResizeOnly"],
+            "fromArrayMs": s["fromArrayInput"], "asarrayMs": s["asarrayOnly"],
+            "normFusedMs": s["normFusedMulAdd"],
+            "resizeShareOfLetterbox": round(100.0 * s["pilResizeOnly"] / max(1e-9, lb), 1),
+            "fromArrayShare": round(100.0 * s["fromArrayInput"] / max(1e-9, lb), 1),
+            "topSteps": [{"step": k, "ms": v} for v, k in order[:4]],
+            "resizeFastestWithin1px": lab["fastestWithin1px"],
+            "resizeFastestWithin1pxDev": lab_dev.get("fastestWithin1px"),
+            "resizeKpsOk": lab["kpsOk"], "resizeKpsOkDev": lab_dev.get("kpsOk"),
+            "gilSpeedup2": res["gil_lab"]["speedup"], "gilSpeedup4": res["gil_lab"]["speedup4"],
+            "cpuCount": res["gil_lab"]["cpuCount"]}
+
+
+def sp_thread_letterbox(crops, reps=30):
+    """两张 crop 的完整 letterbox：串行 vs 现网 di.letterbox_many（调用线程 + 线程池），真实耗时与一致性。"""
+    seq_ms = sp_timeit(lambda: [di.letterbox(c) for c in crops], reps)
+    par_ms = sp_timeit(lambda: di.letterbox_many(crops), reps)
+    ref, got = [di.letterbox(c) for c in crops], di.letterbox_many(crops)
+    return {"crops": len(crops), "seqMs": seq_ms, "manyMs": par_ms,
+            "speedup": round(seq_ms / max(1e-9, par_ms), 3),
+            "bitIdentical": bool(all(np.array_equal(a[0], b[0]) for a, b in zip(ref, got))),
+            "tfIdentical": bool(all(a[1] == b[1] for a, b in zip(ref, got)))}
+
+
+def sp_channel_lab(crops, reps=20):
+    """PIL 的 RGB 重采样对每通道独立同权 → 拆 3 张 L 图并行 resize 应当逐位等价：实测耗时与一致性。
+
+    动机：两张 crop 只有 2 路可并行（实测 1.88×），而 resize 的算术量按通道线性可拆，拆到 6 路就能把
+    16 核用起来。判定标准仍然是「画布逐位相同」——只要有一张 crop 不逐位相同就不落地。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    size = di.INPUT_SIZE
+    pool = ThreadPoolExecutor(max_workers=3 * max(2, len(crops)))
+
+    def planes(crop):
+        c = np.ascontiguousarray(crop)
+        im = Image.frombuffer("RGB", (c.shape[1], c.shape[0]), c, "raw", "RGB", 0, 1)
+        return im.split()
+
+    def run(cs):
+        pl = [p for crop in cs for p in planes(crop)]
+        res = list(pool.map(lambda p: p.resize((size, size), Image.Resampling.BILINEAR), pl))
+        return [np.dstack([np.asarray(x) for x in res[i * 3:i * 3 + 3]]) for i in range(len(cs))]
+
+    try:
+        th_ms = sp_timeit(lambda: run(crops), reps)
+        seq3 = sp_timeit(lambda: [p.resize((size, size), Image.Resampling.BILINEAR)
+                                  for p in planes(crops[0])], reps)
+        split_ms = sp_timeit(lambda: planes(crops[0]), reps)
+        got = run(crops)
+    finally:
+        pool.shutdown(wait=True)
+    ref = [di.letterbox(c)[0] for c in crops]
+    return {"crops": len(crops), "threadChannelMs": th_ms, "planarSeqOneCropMs": seq3,
+            "splitMs": split_ms, "letterboxSeqMs": sp_timeit(
+                lambda: [di.letterbox(c) for c in crops], reps),
+            "bitIdentical": bool(all(np.array_equal(a, b) for a, b in zip(ref, got))),
+            "maxDiff": max(int(np.abs(a.astype(np.int16) - b.astype(np.int16)).max())
+                           for a, b in zip(ref, got))}
 
 
 def sp_agg(configs):
@@ -888,18 +1112,36 @@ def sp_main():
     crops, boxes = sp_two_crops(det, pose, thr, geom, img)
     res["crops"] = {"boxes": boxes, "shapes": [list(c.shape) for c in crops]}
     res["decode_parity"] = sp_decode_parity(pose, batch, crops)
-    single_crop, _ = sp_two_crops(det, pose, thr, geom, htt.htt_load(SP_SINGLE))
+    single_crop, single_boxes = sp_two_crops(det, pose, thr, geom, htt.htt_load(SP_SINGLE))
     res["pre_ablation"] = sp_pre_ablation(crops + single_crop, pose)
     dev_img = os.path.join(ROOT, ".dev", "fixtures", htt.TWO_NAME)
-    dev_crops = sp_two_crops(det, pose, thr, geom, htt.htt_load(dev_img))[0] \
-        if os.path.isfile(dev_img) else None
+    dev_crops, dev_boxes = sp_two_crops(det, pose, thr, geom, htt.htt_load(dev_img)) \
+        if os.path.isfile(dev_img) else (None, [])
     res["blob_ablation"] = sp_blob_ablation(crops + single_crop, pose, dev_crops)
     res["pre_batch_ab"] = sp_pre_batch_ab(crops)
     res["thread_probe"] = sp_thread_probe(crops)
-    res["steps_ms"] = sp_steps(crops + single_crop)
+    # —— 本轮新增：预处理逐步骤定位 + resize 变体 + GIL 探测（热点到底在哪一步）——
+    step_sets = {"fixtureTwoHand": crops, "singleHand": single_crop}
+    if dev_crops:
+        step_sets["devTwoHand"] = dev_crops
+    res["steps_ms_sets"] = sp_steps(step_sets)
+    keys = [k for k in res["steps_ms_sets"]["fixtureTwoHand"] if k != "origSizes"]
+    res["steps_ms"] = {k: sp_med([res["steps_ms_sets"][s][k] for s in res["steps_ms_sets"]])
+                       for k in keys}
+    pairs = [(img, b) for b in boxes] + [(htt.htt_load(SP_SINGLE), b) for b in single_boxes]
+    if dev_crops:
+        pairs += [(htt.htt_load(dev_img), b) for b in dev_boxes]
+    res["crop_lab_ms"] = sp_crop_lab(pairs)
+    res["resize_lab"] = sp_resize_lab(crops + single_crop, pose)
+    if dev_crops:
+        res["resize_lab_dev"] = sp_resize_lab(dev_crops, pose)
+    res["gil_lab"] = sp_gil_lab(crops)
+    res["thread_letterbox"] = sp_thread_letterbox(crops)
+    res["channel_lab"] = sp_channel_lab(crops)
     res["normalize_probe"] = sp_norm_probe(crops + single_crop)
     ab = res["pre_ablation"]
     blob_ab = res["blob_ablation"]
+    res["profile"] = sp_profile_summary(res)
     landed_tag = "b_blobPilCanvas"                 # 现网落地的归一化实现（cv2.dnn.blobFromImages）
     landed_dev = max(blob_ab["agg"][n][landed_tag]["kpsDevPxMax"] for n in blob_ab["agg"])
     best = ab["interp"]["pil"]
