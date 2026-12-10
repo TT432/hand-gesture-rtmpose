@@ -19,8 +19,9 @@ PY_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, PY_DIR)
 
 import cams as cam_mod  # noqa: E402
+import detect_image as di  # noqa: E402
 from fold import (FINGERS, FOUR, FoldClassifier, finger_metrics,  # noqa: E402
-                  fold_default_open_ref, fold_score_array)
+                  fold_conf_min, fold_default_open_ref, fold_score_array)
 from handedness import hn_compute_handedness  # noqa: E402
 from match import frame_feature, match_num, rolling_matcher, template_from  # noqa: E402
 from track import TRK_BACKENDS, HandTracker  # noqa: E402
@@ -44,6 +45,10 @@ DEFAULT_CONFIG = {
     "probe_frames": 45,
     "detect_min_score": 0.5,
     "kps_min_score": 0.35,
+    "min_area_ratio": 0.005,
+    "max_area_ratio": 0.6,
+    "min_tip_spread": 0.45,
+    "weak_min_score": 0.3,
     "finger_kps_min": 0.35,
     "flip_tta": True,        # 离线图片模式：始终按这个来（默认开 TTA）
     "flip_tta_video": True,  # 实时路径起始值；稳态检测 >30ms 会自动关掉（只留单次推理）
@@ -100,6 +105,11 @@ def app_load_config(path=CONFIG_DEFAULT):
     return cfg
 
 
+def app_gate_overrides(cfg):
+    """从 cfg 取四项几何/弱手阈值（显式透传给 gate，不让 gate 回读 config.json）。"""
+    return {key: float(cfg.get(key, DEFAULT_CONFIG[key])) for key in di.GATE_GEOM_KEYS}
+
+
 def app_load_image_bgr(path):
     from PIL import Image
 
@@ -118,10 +128,17 @@ class DemoApp:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        # 阈值一律显式来自 cfg：gate 四项几何/弱手、逐指置信（fold）都走覆盖，不回读 config.json
+        self.gate_overrides = app_gate_overrides(cfg)
+        self.gate_geom = di.gate_config(overrides=self.gate_overrides)
+        di.gate_overrides_set(self.gate_overrides)   # track.py 内部 gate_verdict() 的调用点跟着走
+        self.gate_thresholds = {"detect_min_score": float(cfg["detect_min_score"]),
+                                "kps_min_score": float(cfg["kps_min_score"])}
+        self.fold_conf_min = fold_conf_min(overrides=cfg["finger_kps_min"])
         self.tracker = HandTracker(min_score=cfg["detect_min_score"],
                                    kps_min=cfg["kps_min_score"],
                                    backend=str(cfg.get("backend") or "cpu"))
-        self.clf = FoldClassifier()
+        self.clf = FoldClassifier(conf_min=self.fold_conf_min)
         self.templates = tpl_store.load()
         self.matcher = rolling_matcher(window_ms=WINDOW_MS,
                                        min_score=match_num(cfg["min_match_score"], 0.72))

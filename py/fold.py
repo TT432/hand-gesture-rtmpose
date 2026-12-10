@@ -37,14 +37,34 @@ WHY_LOW_KPS = "low_kps"
 _CONF_MIN_CACHE = {}
 
 
-def fold_conf_min(config_path=None):
-    """逐指置信门槛：py/config.json 的 finger_kps_min（缺省 CONF_MIN_SCORE = 0.35）。
+def fold_conf_override(overrides):
+    """显式覆盖值：接受数字或 {"finger_kps_min": x}；无效/缺省返回 None（= 走文件）。"""
+    if isinstance(overrides, dict):
+        overrides = overrides.get("finger_kps_min")
+    if overrides is None:
+        return None
+    try:
+        value = float(overrides)
+    except (TypeError, ValueError):
+        return None
+    return None if value != value else value
 
-    读失败 / 缺键 / 类型不对一律回落缺省值；同一路径进程内只读一次。
+
+def fold_conf_min(config_path=None, overrides=None):
+    """逐指置信门槛：显式覆盖 > py/config.json 的 finger_kps_min > CONF_MIN_SCORE = 0.35。
+
+    读失败 / 缺键 / 类型不对一律回落缺省值；缓存 key = 路径 + mtime_ns + 覆盖值，
+    所以文件改了或换了 overrides 都不会返回陈旧门槛。
     """
     key = os.path.abspath(config_path or FOLD_CONFIG)
-    if key in _CONF_MIN_CACHE:
-        return _CONF_MIN_CACHE[key]
+    override = fold_conf_override(overrides)
+    try:
+        mtime = os.stat(key).st_mtime_ns
+    except OSError:
+        mtime = None
+    cache_key = (key, mtime, override)
+    if cache_key in _CONF_MIN_CACHE:
+        return _CONF_MIN_CACHE[cache_key]
     value = CONF_MIN_SCORE
     try:
         with open(key, "r", encoding="utf-8") as fh:
@@ -53,7 +73,9 @@ def fold_conf_min(config_path=None):
             value = float(raw["finger_kps_min"])
     except (OSError, ValueError, TypeError):
         value = CONF_MIN_SCORE
-    _CONF_MIN_CACHE[key] = value
+    if override is not None:
+        value = override
+    _CONF_MIN_CACHE[cache_key] = value
     return value
 
 FOLD_THRESHOLD = 0.5
@@ -190,13 +212,14 @@ class FoldClassifier:
     未标定时用内置默认 open_ref（curl 照常给出，但 certain=False）；
     calibrate() 用「张开手」样本的 90 分位覆盖 open_ref，此后 certain=True。
     逐指置信：该指 fmin < self.conf_min 时 certain=False + why="low_kps"（与标定与否无关）；
-    conf_min 取自 py/config.json 的 finger_kps_min（缺省 0.35，构造时读一次）。
+    conf_min 取自 py/config.json 的 finger_kps_min（缺省 0.35）；构造时显式给 conf_min
+    则完全按传入值（DemoApp 就是这样把 cfg 透传下来，不再回读文件）。
     拇指没有关节链 cue（c=0），其 curl 上限为 0.80。
     """
 
-    def __init__(self):
+    def __init__(self, conf_min=None):
         self.open_ref = fold_default_open_ref()
-        self.conf_min = fold_conf_min()
+        self.conf_min = fold_conf_min() if conf_min is None else float(conf_min)
         self.calibrated = False
         self.calib_frames = 0
 

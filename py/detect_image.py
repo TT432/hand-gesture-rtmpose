@@ -286,7 +286,10 @@ GATE_STRONG = 0.3
 GATE_GEOM_DEFAULT = {"min_area_ratio": 0.005, "max_area_ratio": 0.60,
                      "min_tip_spread": 0.45, "weak_min_score": 0.30}
 GATE_SOFT_PREFIX = ("bboxScore", "kpsScoreMin")   # 只挡分数的软闸门，几何闸门一律硬
-_GATE_GEOM = None
+GATE_GEOM_KEYS = tuple(GATE_GEOM_DEFAULT)
+_GATE_GEOM = None        # 最近一次 gate_config 结果（只读引用兼容）
+_GATE_GEOM_CACHE = {}    # (配置文件绝对路径, mtime_ns, 覆盖值元组) -> geom
+_GATE_OVERRIDES = None   # 进程级显式覆盖：DemoApp(cfg) 构造时写入，供不 thread 参数的调用点用
 
 
 def gate_metrics(kps, frame_w, frame_h):
@@ -317,9 +320,9 @@ def gate_metrics(kps, frame_w, frame_h):
     return out
 
 
-def gate_reasons(m, min_score, kps_min, geom=None):
+def gate_reasons(m, min_score, kps_min, geom=None, overrides=None):
     """返回未通过的条件列表；空列表 = 通过。任一条不满足即丢弃（fail-closed）。"""
-    g = geom or gate_config()
+    g = geom or gate_config(overrides=overrides)
     bad = []
     if m["bboxScore"] < float(min_score):
         bad.append("bboxScore %.4f < %.2f" % (m["bboxScore"], float(min_score)))
@@ -337,34 +340,76 @@ def gate_reasons(m, min_score, kps_min, geom=None):
     return bad
 
 
-def gate_config(config_path=None):
-    """py/config.json 的几何/弱手阈值（缺省回落 GATE_GEOM_DEFAULT）；进程内只读一次。"""
+def gate_overrides_norm(overrides):
+    """把显式覆盖规整成 {key: float}：只认 GATE_GEOM_KEYS，None/非数值/NaN 一律丢弃。"""
+    out = {}
+    if not isinstance(overrides, dict):
+        return out
+    for key in GATE_GEOM_KEYS:
+        if key not in overrides:
+            continue
+        try:
+            value = float(overrides[key])
+        except (TypeError, ValueError):
+            continue
+        if value == value:
+            out[key] = value
+    return out
+
+
+def gate_overrides_set(overrides=None):
+    """设置进程级显式覆盖（None/空 = 清空并回到纯文件语义），返回生效中的覆盖。"""
+    global _GATE_OVERRIDES
+    _GATE_OVERRIDES = gate_overrides_norm(overrides) or None
+    return dict(_GATE_OVERRIDES or {})
+
+
+def gate_overrides_get():
+    return dict(_GATE_OVERRIDES or {})
+
+
+def gate_config(config_path=None, overrides=None):
+    """几何/弱手阈值：GATE_GEOM_DEFAULT ← py/config.json ← 进程级覆盖 ← 本次 overrides（后者优先）。
+
+    缓存 key = 配置文件绝对路径 + mtime_ns + 覆盖值元组，所以文件改了或换了 overrides 都不会吃到
+    陈旧值；不传 overrides 且进程级覆盖为空时，语义与旧的「进程内只读一次」完全一致。
+    """
     global _GATE_GEOM
-    if config_path is None and _GATE_GEOM is not None:
-        return _GATE_GEOM
-    geom = dict(GATE_GEOM_DEFAULT)
-    target = config_path or os.path.join(ROOT, "py", "config.json")
+    path = os.path.abspath(config_path or os.path.join(ROOT, "py", "config.json"))
+    over = gate_overrides_norm(_GATE_OVERRIDES)
+    over.update(gate_overrides_norm(overrides))
     try:
-        with open(target, "r", encoding="utf-8") as fh:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        mtime = None
+    key = (path, mtime, tuple(sorted(over.items())))
+    cached = _GATE_GEOM_CACHE.get(key)
+    if cached is not None:
+        _GATE_GEOM = cached
+        return dict(cached)
+    geom = dict(GATE_GEOM_DEFAULT)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
         if isinstance(raw, dict):
-            for key in geom:
-                if key in raw:
-                    geom[key] = float(raw[key])
+            for name in geom:
+                if name in raw:
+                    geom[name] = float(raw[name])
     except (OSError, ValueError, TypeError):
         pass
-    if config_path is None:
-        _GATE_GEOM = geom
-    return geom
+    geom.update(over)
+    _GATE_GEOM_CACHE[key] = geom
+    _GATE_GEOM = geom
+    return dict(geom)
 
 
-def gate_verdict(m, min_score, kps_min, geom=None):
+def gate_verdict(m, min_score, kps_min, geom=None, overrides=None):
     """分级闸门：几何异常一律丢弃；仅分数不足但框级分数达 weak_min_score 的手保留为弱手。
 
     返回 {"bad", "soft", "hard", "weak", "drop"}：soft = 只挡分数的软闸门，hard = 几何闸门。
     弱手要求几何全过（链长/间距/面积都在范围内），因此不会与「几何异常」混淆。
     """
-    g = geom or gate_config()
+    g = geom or gate_config(overrides=overrides)
     bad = gate_reasons(m, min_score, kps_min, g)
     if not bad:
         return {"bad": [], "soft": [], "hard": [], "weak": False, "drop": False}
