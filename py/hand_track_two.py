@@ -206,9 +206,11 @@ IOU_LINK = 0.30                 # 检测框与 track 关联阈值
 # —— 同手重复框抑制：两个嵌套/重叠框判为同一只手 ——
 IOU_DEDUPE = 0.30               # 两框 IoU ≥ 0.30 → 同一只手
 CONTAIN_DEDUPE = 0.80           # 交集 / 小框面积 ≥ 0.80（小框被大框包含）→ 同一只手
-# 送 pose 前对「已被闸门拒绝的候选」的抑制口径（T1）：只吸收**几乎完全重合**的重复框（IoU ≥ 0.70 且长短边
-# 尺寸相近）。**不许**用包含度吸收——低照度伪大框会把真手整个包住、自己又过不了闸门，按包含度抑制就是在
-# 送 pose 前把紧随其后的真手小框丢掉（伪大框吞真手）。
+# 送 pose 前对「已被闸门拒绝的候选」的抑制口径（T1 规则 2，任务书里是**可选项**，跟踪器不启用）：
+# 只吸收**几乎完全重合**的重复框（IoU ≥ 0.70 且长短边尺寸相近），**不许**用包含度吸收。跟踪器一律不传
+# failed 列表（只走规则 1：verified_all 只装已过闸门的候选），因为实测该吸收与 smoke_fastmotion 的
+# no_fake_hand_clean 零容忍互斥（fast60 clean 59/60、fast100 clean 57/60，见 .dev/t1t4_fix_evidence.json）。
+# 这两个常量与 htt_pre_pose_dup 的 failed 分支只为 py/smoke_fixes.py 的 d1_t1_prepose 冻结契约保留。
 PRE_POSE_FAIL_IOU = 0.70
 PRE_POSE_FAIL_SIZE = 1.4
 # —— 同手重复框的裁决口径：按**可信度**留一个，不再「留面积大的」——
@@ -598,13 +600,16 @@ def htt_size_close(a, b, tol=PRE_POSE_FAIL_SIZE):
     return (1.0 / tol) <= aw / bw <= tol and (1.0 / tol) <= ah / bh <= tol
 
 
-def htt_pre_pose_dup(cand, gated, failed, key="bbox"):
+def htt_pre_pose_dup(cand, gated, failed=(), key="bbox"):
     """送 pose 前的同手抑制判定 → (对照框, 原因串) 或 None。
 
-    gated = 本帧**已过闸门**的候选：与它同手就必然是同一只手的重复框，省掉一次前向是安全的。
-    failed = 本帧跑过 pose 但**被闸门拒绝**的候选：只吸收 IoU ≥ PRE_POSE_FAIL_IOU 且尺寸相近的完全重合框。
-    对 failed **不得**用 htt_conflict（含包含度 0.80）判同手：低照度伪大框包含真手、自己又过不了闸门，
-    按包含度抑制就会把紧随其后的真手小框在送 pose 前丢掉（T1 伪大框吞真手）。
+    gated = 本帧**已过闸门**的候选（规则 1）：与它同手就必然是同一只手的重复框，省掉一次前向是安全的。
+    failed = 本帧跑过 pose 但**被闸门拒绝**的候选（规则 2，任务书里是**可选项**）。跟踪器**不启用**规则 2：
+    frame() 只传 gated，failed 恒为空——实测「吸收高 IoU 失败候选」会让 fast60/fast100 clean 档多出一个
+    track（smoke_fastmotion 的 no_fake_hand_clean 零容忍，59/60 与 57/60），故按任务书「若需要」的字面
+    取「不需要」。显式传入 failed 时仍按 IoU ≥ PRE_POSE_FAIL_IOU 且尺寸相近吸收完全重合框，且**不得**用
+    htt_conflict（含包含度 0.80）判同手：低照度伪大框包含真手、自己又过不了闸门，按包含度抑制就会把真手
+    小框在送 pose 前丢掉（该分支仅供 py/smoke_fixes.py 的 d1_t1_prepose 冻结契约使用）。
     """
     for h in gated:
         why = htt_conflict(cand[key], h[key])
@@ -1346,9 +1351,8 @@ class HttTracker:
                   {"_cred": htt_track_cred(t), "trackId": t["id"]})
                  for t in self.tracks if t["misses"] == 0]
         n_pre = 0
-        # verified_all 只装**本帧过了闸门**的候选（T1）：未过闸门的候选不能证明那块图像里没有手。
+        # verified_all 只装**本帧过了闸门**的候选（T1 规则 1）：未过闸门的候选不能证明那块图像里没有手。
         verified_all = []
-        verified_fail = []            # 本帧跑过 pose 但被闸门拒的候选：只用于吸收完全重合的重复框
         for c in fresh[:CAND_VERIFY_MAX]:
             if poses >= POSE_CAP_FRAME:
                 c["stage"], c["dropReason"] = "pose_cap", "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME
@@ -1360,9 +1364,9 @@ class HttTracker:
             # 图像区域/同一只手的第二次检测变不出新信息，只会把预算从别的候选那里抢走。这不砍预算：任意候选
             # 的第一张总是会被验证。旧口径只在「同一簇且 IoU ≥ 0.5」时抑制，跨簇的同手框会各验一次；预算从
             # 4/4 恢复成 8/12 后它们还会各 spawn 一次 → 单手序列出假手（fast100 clean 曾掉到 53/60）。
-            # 对被闸门拒掉的候选只吸收 IoU ≥ 0.70 且尺寸相近的完全重合框（见 htt_pre_pose_dup）：低照度伪大框
-            # 包住真手、自己过不了闸门时，按包含度吸收会在送 pose 前把真手小框丢掉（T1）。
-            dup_pre = htt_pre_pose_dup(c, verified_all, verified_fail)
+            # T1 规则 2（吸收高 IoU 的已失败候选）按任务书是**可选项**，这里不传 failed 列表：它与
+            # smoke_fastmotion 的 no_fake_hand_clean 零容忍互斥（fast60 clean 59/60、fast100 clean 57/60）。
+            dup_pre = htt_pre_pose_dup(c, verified_all)
             if dup_pre is not None:
                 near, why_pre = dup_pre
                 c["stage"] = "dedupe_pre_pose"
@@ -1414,11 +1418,10 @@ class HttTracker:
                                                       / max(1e-9, c["bbox"][3] - c["bbox"][1]), 3),
                                   "areaOverFrame": rec["areaOverFrame"]})
             if rec["accepted"]:
-                verified_all.append(c)   # 只有过了闸门的候选才算「已确认的同手对照」（T1）
+                verified_all.append(c)   # 只有过了闸门的候选才算「已确认的同手对照」（T1 规则 1）
                 c["stage"], c["dropReason"] = "verified", None
                 accepted.append((c, rec))
             else:
-                verified_fail.append(c)
                 c["stage"], c["dropReason"] = "gate", rec["dropReason"]
                 self._reject("gate", rej)
                 # detected_but_pose_gate 的归因证据：候选框多大 / 多长、按 CAND_PAD 裁完再检测的分数多少。
