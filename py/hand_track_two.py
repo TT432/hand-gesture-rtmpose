@@ -28,17 +28,28 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    真机复跑里 maxSide 35~52px（短边 720 的 4.9%~7.2%）被旧的单条 8% 判据拒了 60+ 次，而面积占比是正常
    量级；两条判据各自的命中次数分别记在 pregate.side / pregate.area）的候选才送 pose；按**面积降序**
    （真手更像大框，不是按分数）只验前 CAND_VERIFY_MAX(4) 个；全帧 pose 次数上限 POSE_CAP_FRAME(4)
-   （= 2 个 track + 2 个救援/新候选；含跟踪用掉的）。送 pose **之前**先按框 IoU ≥ IOU_PREDEDUPE(0.5)
-   去掉同一只手的重复框（真机「同手重复框」52 次说明旧版去重发生在 pose 之后，预算全烧在重复框上）。
+   （= 2 个 track + 2 个救援/新候选；含跟踪用掉的）。重叠候选（同手重复框）不再在送 pose 前就按面积
+   丢掉：同簇候选簇头先验、簇头没过闸门才补验同簇其余候选（见 ④），只留「近重复框」按 IoU ≥
+   IOU_PREDEDUPE(0.5) 在验证前抑制（真机「同手重复框」52 次说明旧版去重发生在 pose 之后，预算全烧在
+   重复框上）。
    候选裁剪外扩用 CAND_PAD(1.6) 而不是跟踪的 TRACK_PAD(1.25)：真机
    detected_but_pose_gate 9 次的候选大多是小框，1.25 倍只留极窄上下文、pose 容易掉分；每个没过闸门的
    候选都把「bbox 面积 / 宽高比 / 裁剪后再检测的 kpsScoreMean / cropRect」记进 diagnostics.poseGate。
    每个候选「在哪一步被丢」（score / pregate / dedupe / dedupe_pre_pose /
    pose_cap / gate / full / dedupe_post / area_trunc / linked）都记进 diagnostics。
 ④ 同手去重（真机单手场景两个嵌套框被同时接受、track_frames=0 的根因）：IoU ≥ IOU_DEDUPE(0.30) 或
-   小框被大框覆盖 ≥ CONTAIN_DEDUPE(0.80) 即判为同一只手、只留面积大的那个。**接受前**跑一次（省掉小框
-   的 pose），**接受后**再跑一次（防两次验证各自通过），track 表在本帧更新后再跑一次（防历史重复 track
-   持续占槽位）。新建 track 的条件是「通过 21 点闸门」（不额外要求高分数），spawn_attempt/spawn_ok/
+   小框被大框覆盖 ≥ CONTAIN_DEDUPE(0.80) 即判为同一只手，但**不再「只留面积大的」**——按可信度裁决
+   （htt_dedupe_pick）：a 已过闸门的 > 未过闸门的（正在跟踪的手另算最高档，它多了连续命中这条时序证据）；
+   b 都过 → kpsScoreMean 高者；c 都未过 → det_score 高者；d 仍相同才比面积。旧口径（只看面积）在低照度
+   下会把「分数极低的伪大框」留下、把被它整个包住的真手丢掉（伪框自己过不了闸门，真手连 pose 都没做过）
+   ——那是规则缺陷，不是参数问题。
+   顺序也改了：重叠候选先划簇（htt_dedupe_clusters），每簇**簇头（面积最大的那个）先验**，簇头没过闸门
+   = 「伪大框吞真手」的签名，这时才把同簇其余候选（按「更像手、更小」排序）补验一次，验完再按上面的
+   可信度裁决（预算不足时拿到机会的是更像真手的那个）。**接受后**再裁决一次（健康 track + 新接受的候选
+   一起过 htt_dedupe_claims），track 表在本帧更新后再裁决一次（防历史重复 track 持续占槽位）。
+   诊断：每个被丢弃的候选带 dedupe_keep_reason（gate/score/det/area）与 dedupe_lost_hand_risk
+   （被丢的那个其实过了闸门时计数）；计数桶在 diagnostics.dedupe 与输出 JSON 的 dedupe 段。
+   新建 track 的条件是「通过 21 点闸门」（不额外要求高分数），spawn_attempt/spawn_ok/
    spawn_rejected_reason 计数暴露为什么没建起来。跟踪阶段（crop 自 track 的 pose）不做任何面积/宽高比
    过滤：track 已经过闸门验证，面积闸门只属于检测准入与候选验证。
 
@@ -188,6 +199,17 @@ IOU_LINK = 0.30                 # 检测框与 track 关联阈值
 # —— 同手重复框抑制：两个嵌套/重叠框判为同一只手 ——
 IOU_DEDUPE = 0.30               # 两框 IoU ≥ 0.30 → 同一只手
 CONTAIN_DEDUPE = 0.80           # 交集 / 小框面积 ≥ 0.80（小框被大框包含）→ 同一只手
+# —— 同手重复框的裁决口径：按**可信度**留一个，不再「留面积大的」——
+# 优先序：a 已过闸门的 > 未过闸门的；b 都过 → kpsScoreMean 高者；c 都未过 → det_score 高者；
+# d 仍相同才比面积。旧口径（只看面积）在低照度下会把「分数极低的伪大框」留下、把被它完全包住的真手丢掉
+# ——伪框自己过不了闸门，真手连 pose 都没做过，是规则缺陷而不是参数问题。
+# 档位里多一档 TRACK：本帧 track pose 已过闸门、且有连续命中历史的手，比「只有一帧证据的新候选」更可信。
+# 少了这一档，新候选会靠单帧 kpsScoreMean 顶掉正在跟的手（实测：伪造第二只手 4~7 帧 + 真手 ROI 被顶歪
+# 后连丢 3 帧，fast60 clean 60/60 → 56/60、握拳 clean 4/5 → 1/5）。
+DEDUPE_CRED_TRACK, DEDUPE_CRED_GATE, DEDUPE_CRED_UNGATED, DEDUPE_CRED_UNVERIFIED = 3, 2, 1, 0
+# 「更像手」的几何口径（只在预算分配 / 几何代理裁决时用）：长宽比落在区间内、面积不过大（小者优先）。
+DEDUPE_HAND_ASPECT = (0.4, 2.5)
+DEDUPE_VERIFY_PER_CLUSTER = 2   # 同一重叠簇最多送 2 个候选去 pose（够裁决即可，再多是白烧前向）
 # 廉价几何预筛：宽高比。设计值 0.4~2.5；下限放到 0.35 是因为 canonic 单手 fixture
 # py/fixtures/hand.png 里那只竖直手的检测框实测 207x522 px（aspect 0.3961，见
 # .dev/hand_track_two_report.json 里该用例的 pregate 丢弃记录），卡 0.4 会把真手挡在 pose 之前。
@@ -275,10 +297,8 @@ def htt_pregate_metrics(bbox, img_w, img_h, geom):
     「最长边 ≥ 短边 8%」单条就把真手拒了 60+ 次；而它们面积占比 0.0010~0.0030 是正常量级。单条下限越界
     一律放行，交给 21 点闸门（kpsScoreMean ≥ 分档硬地板等硬条件不变）把关。
     为什么上限改成单条即拒（面积越界 = 硬条件必拒，见 areaOverMax）：偏暗双手档实测检测器会在低照度吐
-    「全帧级」伪框（static2_30 dark：detScore 0.1353、areaOverFrame 0.80），它自己在闸门必被面积条件拒掉，
-    但**接受前的同手去重**按「小框被大框包含 ≥ 0.80」把它当真手的大框，吃掉真左手候选（containment 0.988）
-    ——那只手于是永远没有机会进 pose（实测它的 kpsScoreMean 本来有 0.5047）。这条不在预筛里提前拒，就会
-    在去重环节变成误杀；提前拒不放宽也不新增任何阈值。
+    「全帧级」伪框（static2_30 dark：detScore 0.1353、areaOverFrame 0.80），它自己在闸门必被面积条件拒掉。
+    这条提前拒省掉一次无谓的 pose，也让它不再参与同手去重的簇划分（去重已按可信度裁决，但预算仍按簇分配）。
     """
     bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
     need = min(img_w, img_h) * MIN_SIDE_FRAC
@@ -510,39 +530,169 @@ def htt_conflict(small, big):
     return None
 
 
-def htt_dedupe(items, key="bbox"):
-    """按面积降序贪心抑制同一只手的嵌套/重叠框：大框留下，小框丢弃。
+def htt_dedupe_cred(item):
+    """可信度三元组 (闸门档, kpsScoreMean, detScore)，越大越可信。
 
-    返回 (kept, suppressed)，suppressed = [(item, keeper, 原因)]。同一个函数在候选上（接受前）与
-    接受结果上（接受后）各跑一次，语义一致。
+    闸门档 2=已过闸门、1=跑过 pose 但没过闸门、0=还没跑 pose（没有 kps，只有检测分数）。
+    track / 占位框没有 verified 字段，可直接用 `_cred` 显式给出（它们都是过去某一帧过了闸门的）。
+    """
+    if item.get("_cred") is not None:
+        return tuple(item["_cred"])
+    v = item.get("verified") or {}
+    det = float(item.get("score") or 0.0)
+    if v:
+        return ((DEDUPE_CRED_GATE if v.get("accepted") else DEDUPE_CRED_UNGATED),
+                float(v.get("kpsScoreMean") or 0.0), det)
+    return (DEDUPE_CRED_UNVERIFIED, 0.0, det)
+
+
+def htt_dedupe_key(item, key="bbox"):
+    """可信度排序键（降序优先）：闸门档 → [track 还有 hits 一档] → kpsScoreMean → det_score → 面积。
+
+    面积永远放最后（旧口径只比面积，现在只在四条判据全平时兜底）。
+    """
+    return tuple(htt_dedupe_cred(item)) + (round(hd2.box_area(item[key]), 3),)
+
+
+def htt_dedupe_pick(a, b, key="bbox"):
+    """两框判为同一只手时留谁 → (win, lose, reason)，reason ∈ gate/score/det/area。
+
+    reason 取「从末尾数第几位不同」：末位=面积→area、次末=det 分→det、再前=kpsScoreMean→score、
+    更前面（闸门档 / track 的连续命中 hits）→gate（都属「可信度档位」这一类判定）。
+    """
+    ka, kb = htt_dedupe_key(a, key), htt_dedupe_key(b, key)
+    reason = "area"
+    for i, (x, y) in enumerate(zip(ka, kb)):
+        if x == y:
+            continue
+        back = len(ka) - 1 - i
+        reason = "area" if back == 0 else "det" if back == 1 else "score" if back == 2 else "gate"
+        break
+    return (a, b, reason) if ka >= kb else (b, a, reason)
+
+
+def htt_handlike_key(item, key="bbox"):
+    """「更像手」的排队键（越小越先拿到 pose）：长宽比先落在 DEDUPE_HAND_ASPECT 内，再比面积（小者优先）。
+
+    只决定**预算不足时谁先验**，不决定去留（去留由 htt_dedupe_pick 按可信度裁决）。低照度下伪框常是
+    「把真手整个包住的大框」：按面积排队会让它先烧掉预算，真手连 pose 的机会都没有。
+    """
+    b = item[key]
+    bw, bh = max(1e-6, b[2] - b[0]), max(1e-6, b[3] - b[1])
+    asp = bw / bh
+    return (0 if DEDUPE_HAND_ASPECT[0] <= asp <= DEDUPE_HAND_ASPECT[1] else 1,
+            round(hd2.box_area(b), 3))
+
+
+def htt_dedupe_clusters(items, key="bbox"):
+    """按「同手重复框」判据把候选划簇（同簇 = 同一只手的不同候选），返回 [[item, ...], ...]。"""
+    clusters = []
+    for it in items:
+        for cl in clusters:
+            if any(htt_conflict(it[key], m[key]) or htt_conflict(m[key], it[key]) for m in cl):
+                cl.append(it)
+                break
+        else:
+            clusters.append([it])
+    return clusters
+
+
+def htt_verify_queue(clusters, key="bbox"):
+    """送 pose 的候选队列（每簇头一个，簇头 = 簇内面积最大的那个；簇间按面积降序，旧语义不变）。
+
+    队列分两段：①每个簇的簇头 ②其余成员（簇内「更像手、更小」的排在前面）。簇头先验，保证每只手都有
+    机会过 pose；簇内其余成员只在两种情况下才动手：簇头**没过闸门**（= 「伪大框吞掉真手」的签名，见
+    _full_detect 的补验）或预算尚有富余。
+    """
+    head, tail = [], []
+    for cl in sorted(clusters, key=lambda c: -max(hd2.box_area(m[key]) for m in c)):
+        members = sorted(cl, key=lambda x: -hd2.box_area(x[key]))
+        members[0]["dedupeHead"] = True
+        head.append(members[0])
+        rest = sorted(members[1:], key=lambda x: htt_handlike_key(x, key))
+        for m in rest:
+            m["dedupeHead"] = False
+        tail.extend(rest)
+    return head + tail
+
+
+def htt_dedupe(items, key="bbox"):
+    """同手重复框抑制（整组裁决）：两框冲突时按可信度留一个，返回 (kept, suppressed)。
+
+    suppressed = [(item, keeper, 原因串, 裁决依据)]，裁决依据 ∈ gate/score/det/area。
+    输入顺序不影响结果的可信度优先级（面积只在四条判据全平时兜底）。
     """
     kept, dropped = [], []
-    for it in sorted(items, key=lambda x: -hd2.box_area(x[key])):
-        why, keeper = None, None
-        for k in kept:
-            why = htt_conflict(it[key], k[key])
-            if why:
-                keeper = k
-                break
-        if why:
-            dropped.append((it, keeper, why))
-        else:
-            kept.append(it)
+    for it in items:
+        cur = it
+        for i, k in enumerate(kept):
+            why = htt_conflict(cur[key], k[key]) or htt_conflict(k[key], cur[key])
+            if not why:
+                continue
+            win, lose, reason = htt_dedupe_pick(cur, k, key)
+            dropped.append((lose, win, why, reason))
+            if win is cur:
+                kept[i] = cur
+            cur = None
+            break
+        if cur is not None:
+            kept.append(cur)
     return kept, dropped
 
 
-def htt_taken_conflict(bbox, kps_box, taken):
-    """候选框与 taken（已有健康 track / 已确认候选的 bbox + 21 点包围盒）是否同一只手。
+def htt_dedupe_claims(claims):
+    """「已占位」整组裁决（接受后去重）：健康 track + 本帧已接受的候选一起过一遍。
 
-    返回 (原因, 已占用手框) 或 (None, None)。判断三向都看：候选检测框 vs 已占框、候选 21 点包围盒 vs
-    已占 21 点包围盒、已占 21 点包围盒 vs 候选 21 点包围盒（同一只手会同时出紧手框与手+手臂大框）。
+    每个 claim = {"bbox", "kpsBox", "kind": "track"|"cand", "verified"|"_cred", "cand"}。
+    冲突判据三向都看（候选框 / 21 点包围盒互为包含，见 htt_taken_conflict）；冲突时按可信度留一个——
+    旧口径按面积留大框，正是「伪大框吞掉真手」的另一半。
+    返回 (kept, dropped=[(lose_claim, win_claim, 原因串, 裁决依据)])，kept 保持输入顺序。
     """
-    for b, kb in taken:
+    kept, dropped = [], []
+    for cl in claims:
+        clash = None
+        for i, k in enumerate(kept):
+            why = (htt_conflict(cl["bbox"], k["bbox"]) or htt_conflict(cl["kpsBox"], k["kpsBox"])
+                   or htt_conflict(k["kpsBox"], cl["kpsBox"]))
+            if why:
+                clash = (i, k, why)
+                break
+        if clash is None:
+            kept.append(cl)
+            continue
+        i, k, why = clash
+        win, lose, reason = htt_dedupe_pick(cl, k)
+        dropped.append((lose, win, why, reason))
+        if win is cl:                              # 新 claim 更可信 → 顶掉同手的那条旧 claim
+            kept[i] = cl
+    return kept, dropped
+
+
+def htt_track_cred(tr):
+    """track 的可信度：闸门档 TRACK 之下先比 hits（连续命中的时序证据），再比 kpsScoreMean / det 分。
+
+    为什么要 hits 这一档：刚用一帧检测框新建的 track 单帧 pose 分常常比正在跟的手更高（握拳帧真手只有
+    0.18~0.20、新裁一次是 0.28），只比 kpsScoreMean 会让「一帧新候选」把「跟了 3 帧的手」顶掉，实测真手
+    随即连丢 3 帧（握拳 clean 4/5 → 1/5）。taken/claims 里 track 与候选相比时档位（3 > 2）已经先决定胜负。
+    """
+    return (DEDUPE_CRED_TRACK, int(tr.get("hits") or 0),
+            float(tr.get("kpsScoreMean") or 0.0), float(tr.get("detScore") or 0.0))
+
+
+def htt_taken_conflict(bbox, kps_box, taken):
+    """候选框与 taken（已有健康 track / 已确认候选）是否同一只手。
+
+    返回 (原因, 已占用手框, 来源) 或 (None, None, None)。taken 元素可带第 3 项（来源 dict，用于裁决归因）。
+    判断三向都看：候选检测框 vs 已占框、候选 21 点包围盒 vs 已占 21 点包围盒、已占 21 点包围盒 vs
+    候选 21 点包围盒（同一只手会同时出紧手框与手+手臂大框）。
+    """
+    for entry in taken:
+        b, kb = entry[0], entry[1]
         why = (htt_conflict(bbox, b) or htt_conflict(kps_box, kb)
                or htt_conflict(kb, kps_box))
         if why:
-            return why, b
-    return None, None
+            return why, b, (entry[2] if len(entry) > 2 else None)
+    return None, None, None
 
 
 def htt_track_linkable(tr):
@@ -611,7 +761,8 @@ def htt_empty_stats():
     """没跑全帧检测时的同形 stats：frame() / _miss_reason 无条件读这些键。"""
     return {"rows": 0, "scoreMax": 0.0, "det_ms": 0.0, "scoreThr": SPAWN_SCORE_THR, "pool": 0,
             "linked": 0, "fresh": 0, "verified": 0, "spawned": 0, "dedupePre": 0, "dedupePost": 0,
-            "dedupePrePose": 0,
+            "dedupePrePose": 0, "dedupeClusters": 0, "dedupeKeepReason": htt_empty_keep_reason(),
+            "dedupeLostHandRisk": 0,
             "pose_ms": 0.0, "areaTruncated": 0, "capDropped": [], "spawnRejected": {},
             "pregate": htt_empty_pregate(), "poseGate": [], "evicted": []}
 
@@ -619,6 +770,11 @@ def htt_empty_stats():
 def htt_empty_pregate():
     """几何预筛计数桶的同形空值（side / area 各自命中次数 + 同时越界真正被拒的次数）。"""
     return {"side": 0, "area": 0, "aspect": 0, "bothRejected": 0, "scored": 0}
+
+
+def htt_empty_keep_reason():
+    """去重裁决依据的计数桶（dedupe_keep_reason）：gate / score / det / area 各被用到几次。"""
+    return {"gate": 0, "score": 0, "det": 0, "area": 0}
 
 
 def htt_relocalize_window(bbox, img_w, img_h, pad=RELOCALIZE_PAD):
@@ -895,6 +1051,8 @@ class HttTracker:
                          "capHitFrames": 0, "capDroppedScores": [], "posesPerFrame": [],
                          "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {}, "evictedStale": 0,
                          "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0, "dedupePrePose": 0,
+                         # 去重裁决诊断：保留依据分布 + 「丢掉的那个其实过了闸门」的风险计数
+                         "dedupeKeepReason": htt_empty_keep_reason(), "dedupeLostHandRisk": 0,
                          "relocalizeAttempt": 0, "relocalizeOk": 0, "fullDetectFrames": 0,
                          "batchForwards": 0, "batchPoses": 0, "startupDetectFrames": 0,
                          "poseGateCands": 0, "pregate": htt_empty_pregate(),
@@ -907,6 +1065,13 @@ class HttTracker:
     def _reject(self, why, bucket):
         """spawn 拒绝计数：why ∈ score/pregate/dedupe/dedupe_pre_pose/pose_cap/full/gate/dedupe_post。"""
         bucket[why] = bucket.get(why, 0) + 1
+
+    def _keep_reason(self, reason, stats=None):
+        """去重裁决依据计数（diagnostics.dedupe_keep_reason ∈ gate/score/det/area）。"""
+        self.counters["dedupeKeepReason"][reason] = \
+            self.counters["dedupeKeepReason"].get(reason, 0) + 1
+        if stats is not None:
+            stats["dedupeKeepReason"][reason] += 1
 
     def _miss_reason(self, dstats, pruned):
         """本帧存活 track < 2 时，第二只手缺席的原因（一帧只归一个桶：按候选走到最远的一步归类）。
@@ -993,16 +1158,19 @@ class HttTracker:
         for key in ("side", "area", "aspect", "bothRejected", "scored"):
             self.counters["pregate"][key] = self.counters["pregate"].get(key, 0) + pre[key]
         self.counters["spawnAttempt"] += len(pool)
-        # 接受前抑制：同一只手的嵌套/重叠框只留面积大的（省掉小框那次 pose）
-        pool, pre_dropped = htt_dedupe(pool)
-        for c, keeper, why in pre_dropped:
-            c["stage"] = "dedupe"
-            c["dropReason"] = ("同手重复框：%s（保留面积大的框 %s）"
-                               % (why, [round(float(v), 1) for v in keeper["bbox"]]))
-            self._reject("dedupe", rej)
-        self.counters["dedupePre"] += len(pre_dropped)
+        # 接受前的同手重复框：**不再**只留面积大的（低照度下伪大框会把被它包住的真手整个吃掉），改为
+        # 划簇 + 排队——同簇候选各自过 pose（预算允许时），验完再按可信度裁决（htt_dedupe_pick）。
+        clusters = htt_dedupe_clusters(pool)
+        for cid, cl in enumerate(clusters):
+            for m in cl:
+                m["dedupeCluster"] = cid
+                m["dedupeSiblings"] = [x for x in cl if x is not m]
+        self.counters["dedupeClusters"] = self.counters.get("dedupeClusters", 0) + len(clusters)
         fresh, linked = [], 0
-        for c in pool:
+        # 关联顺序按面积降序：丢失中的 track 会被「第一个 IoU 命中的候选」重新锚定，先匹配大框才是真手的
+        # 完整观测（旧口径里小框在送 pose 前就被池级去重丢了，所以顺序里不存在小框；现在池里保留全部候选，
+        # 必须先匹配大框，否则碎框会把丢失 track 的 ROI 锚歪——实测握拳 clean 档 4/5 → 1/5）。
+        for c in sorted(pool, key=lambda x: -hd2.box_area(x["bbox"])):
             best, best_iou = None, 0.0
             # 只与「还活着」的 track 关联：本帧 pose 刚把 track 累到 misses ≥ MISS_KILL（或 dedupe_track
             # 直接打满）时它已经是僵尸，prune 在本函数之后才执行；若让它参与关联，同位置的新检测候选会走
@@ -1034,50 +1202,81 @@ class HttTracker:
                 linked += 1
                 continue
             fresh.append(c)
-        fresh.sort(key=lambda c: -hd2.box_area(c["bbox"]))      # 面积降序：真手更像大框
+        # 排队：每簇先出簇头（= 簇内面积最大的那个，簇间按面积降序，旧语义不变），簇内其余成员排在
+        # 所有簇头之后——预算不足时是簇头拿到 pose，而不是同手的碎框。
+        by_cluster = {}
+        for c in fresh:
+            by_cluster.setdefault(c.get("dedupeCluster"), []).append(c)
+        fresh = htt_verify_queue([by_cluster[k] for k in sorted(by_cluster,
+                                                                key=lambda k: (k is None, k))])
         stats = {"rows": meta["rows"], "scoreMax": meta["scoreMax"], "det_ms": meta["det_ms"],
                  "scoreThr": thr, "pool": len(pool), "linked": linked, "fresh": len(fresh),
-                 "verified": 0, "spawned": 0, "dedupePre": len(pre_dropped), "dedupePost": 0,
+                 "verified": 0, "spawned": 0, "dedupePre": 0, "dedupePost": 0, "dedupePrePose": 0,
+                 "dedupeClusters": len(clusters), "dedupeKeepReason": htt_empty_keep_reason(),
+                 "dedupeLostHandRisk": 0,
                  "pose_ms": 0.0,                      # 候选验证花掉的 pose 耗时，记进 frame() 的 pose_ms
                  "areaTruncated": max(0, len(fresh) - CAND_VERIFY_MAX), "capDropped": [],
                  "pregate": pre, "poseGate": []}
         for c in fresh[CAND_VERIFY_MAX:]:
             c["stage"] = "area_trunc"
-            c["dropReason"] = "面积降序第 %d 名之后（只验前 %d 个）" % (CAND_VERIFY_MAX, CAND_VERIFY_MAX)
+            c["dropReason"] = ("验证队列第 %d 名之后（只验前 %d 个；簇头优先，保证每只手都有机会）"
+                               % (CAND_VERIFY_MAX, CAND_VERIFY_MAX))
         accepted = []
         evicted = []
-        # taken = 已确认的占位：健康 track（misses==0）与被接受的候选，都是 (bbox, 21 点包围盒)。
-        # 占位前先按它做冲突检查——同一只手的重复框不许把槽位占掉（旧口径把「已 accepted 但尚未过
-        # dedupe_post 的候选」也算进 occupied，真第二只手因此被 "full" 直接丢弃，连 pose 都不做）。
-        taken = [(t["bbox"], htt_kps_bbox(t["kps21"], w, h)) for t in self.tracks if t["misses"] == 0]
-        # 送 pose 之前的框级去重（IoU ≥ IOU_PREDEDUPE）：同一只手常同时出「紧手框」与「手+手臂大框」，
-        # 两者都过闸门后才在 dedupe_post/dedupe_track 里被摘掉——那时 pose 已经白烧了（真机 52 次）。
-        # 这里在验证前就按 IoU 0.5 去一遍，重复框不再进 pose 队列。
+        # taken = 已确认的占位：健康 track（misses==0），元素为 (bbox, 21 点包围盒, 来源)。占位前先按它做
+        # 冲突检查——同一只手的重复框不许把槽位占掉（旧口径把「已 accepted 但尚未过 dedupe_post 的候选」
+        # 也算进 occupied，真第二只手因此被 "full" 直接丢弃，连 pose 都不做）。
+        taken = [(t["bbox"], htt_kps_bbox(t["kps21"], w, h),
+                  {"_cred": htt_track_cred(t), "trackId": t["id"]})
+                 for t in self.tracks if t["misses"] == 0]
         n_pre = 0
-        kept_before = []
-        for c in fresh[:CAND_VERIFY_MAX]:
-            dup = next((k for k in kept_before if htt_iou(c["bbox"], k["bbox"]) >= IOU_PREDEDUPE), None)
-            if dup is not None:
-                c["stage"] = "dedupe_pre_pose"
-                c["dropReason"] = ("送 pose 前同手去重：bbox IoU %.3f ≥ %.2f（保留面积大的框 %s，省一次前向）"
-                                   % (htt_iou(c["bbox"], dup["bbox"]), IOU_PREDEDUPE,
-                                      [round(float(v), 1) for v in dup["bbox"]]))
-                self._reject("dedupe_pre_pose", rej)
-                n_pre += 1
-                continue
-            kept_before.append(c)
-        for c in fresh[:CAND_VERIFY_MAX]:
-            if c.get("stage") == "dedupe_pre_pose":
+        verified_clusters = {}
+        work = list(fresh[:CAND_VERIFY_MAX])
+        pos = 0
+        while pos < len(work):
+            c = work[pos]
+            pos += 1
+            if c.get("stage"):
                 continue
             if poses >= POSE_CAP_FRAME:
                 c["stage"], c["dropReason"] = "pose_cap", "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME
                 stats["capDropped"].append(round(float(c["score"]), 4))
                 self._reject("pose_cap", rej)
                 continue
-            # 已接受候选的框同样先比一次 IoU（本轮新占位）：重复框在验证前就被挡掉。
-            dup_taken = next((b for b, _kb in taken if htt_iou(c["bbox"], b) >= IOU_PREDEDUPE), None)
+            cid = c.get("dedupeCluster")
+            done = verified_clusters.get(cid) or []
+            # 同簇「近重复框」（bbox IoU ≥ IOU_PREDEDUPE，同一块图像区域的两次检测）：验两个等于白烧一次
+            # 前向且无可裁决信息，留簇内已验过的那个。
+            near = next((h for h in done if htt_iou(c["bbox"], h["bbox"]) >= IOU_PREDEDUPE), None)
+            if near is not None:
+                c["stage"] = "dedupe_pre_pose"
+                c["dedupe_keep_reason"] = "area"
+                self._keep_reason("area", stats)
+                c["dropReason"] = ("送 pose 前同手近重复框：bbox IoU %.3f ≥ %.2f（同一块图像区域，"
+                                   "保留已验框 %s）" % (htt_iou(c["bbox"], near["bbox"]), IOU_PREDEDUPE,
+                                                       [round(float(v), 1) for v in near["bbox"]]))
+                self._reject("dedupe_pre_pose", rej)
+                n_pre += 1
+                continue
+            # 同簇非簇头成员：簇头**已过闸门**时它就是同一只手的重复框，不再花一次前向；簇头没过闸门时
+            # 才把它当「可能被伪大框包住的真手」补验（本轮修复的核心路径，见下方 failed 分支）。
+            if not c.get("dedupeHead") and done:
+                head = done[0]
+                if (head.get("verified") or {}).get("accepted"):
+                    c["stage"] = "dedupe_pre_pose"
+                    c["dedupe_keep_reason"] = "gate"
+                    self._keep_reason("gate", stats)
+                    c["dropReason"] = ("同簇簇头已过闸门（kpsScoreMean %.4f），同手重复框不再验"
+                                       % float(head["verified"]["kpsScoreMean"]))
+                    self._reject("dedupe_pre_pose", rej)
+                    n_pre += 1
+                    continue
+            # 已确认的占位（健康 track）同样先比一次 IoU：重复框在验证前就被挡掉。
+            dup_taken = next((e[0] for e in taken
+                              if htt_iou(c["bbox"], e[0]) >= IOU_PREDEDUPE), None)
             if dup_taken is not None:
                 c["stage"] = "dedupe_pre_pose"
+                c["dedupe_keep_reason"] = "gate"
                 c["dropReason"] = ("送 pose 前同手去重：与已占位框 IoU %.3f ≥ %.2f（框 %s）"
                                    % (htt_iou(c["bbox"], dup_taken), IOU_PREDEDUPE,
                                       [round(float(v), 1) for v in dup_taken]))
@@ -1112,6 +1311,7 @@ class HttTracker:
                                   "candAspect": round((c["bbox"][2] - c["bbox"][0])
                                                       / max(1e-9, c["bbox"][3] - c["bbox"][1]), 3),
                                   "areaOverFrame": rec["areaOverFrame"]})
+            verified_clusters.setdefault(cid, []).append(c)     # 同簇后续成员据此判「近重复」与可信度
             if rec["accepted"]:
                 c["stage"], c["dropReason"] = "verified", None
                 accepted.append((c, rec))
@@ -1135,22 +1335,50 @@ class HttTracker:
                      "kpsMeanMin": rec.get("kpsMeanMin"),
                      "dropReason": (rec["dropReason"] or "")[:140]})
                 self.counters["poseGateCands"] += 1
-        # 接受后再去重一次：两次验证各自通过的两只「同一只手」只留面积大的那只。
-        # 判据要连 21 点包围盒一起看：同一只手会同时出「紧手框」和「手+手臂的大框」，两者 bbox IoU 只有
+                # 簇头没过闸门 = 「伪大框吞掉真手」的签名（低照度下伪框把真手整个包住，自己过不了闸门）：
+                # 这时才给同簇里满足该签名的候选补一次 pose 机会（簇内最多 DEDUPE_VERIFY_PER_CLUSTER 次），
+                # 补验的票**排在所有簇头之后**（append 到队尾）——第二只真手的簇头不会被它挤掉预算。
+                if len(done) < DEDUPE_VERIFY_PER_CLUSTER:
+                    rest = [m for m in (c.get("dedupeSiblings") or [])
+                            if (m.get("stage") is None or m.get("stage") == "area_trunc")]
+                    if rest and poses < POSE_CAP_FRAME:
+                        sib = min(rest, key=lambda x: htt_handlike_key(x))
+                        sib["stage"], sib["dropReason"] = None, None   # 从 area_trunc 里捞回来补验
+                        work.append(sib)
+        # 接受后再裁决一次：本帧所有「已过闸门的占位」（健康 track + 刚接受的候选）一起过一遍，同手重复框
+        # 按可信度留一个（都过了闸门 → 比 kpsScoreMean，见 htt_dedupe_pick），不再只看面积。
+        # 判据连 21 点包围盒一起看：同一只手会同时出「紧手框」和「手+手臂的大框」，两者 bbox IoU 只有
         # 0.30 左右、包含度 0.35~0.67（bbox 判据挡不住），但 21 点包围盒 IoU 0.91~0.92、小框被大框包含
         # 1.00（.dev/two_hand_keepalive_diag.json 单手 fixture 第 10/20 帧）。只看 bbox 会多出一只假手，
         # 且假手只活 1 帧（下一帧才被 track 级去重摘掉）——单手场景 frames_with_2hands 因此从 0 变 2。
-        for c, rec in sorted(accepted, key=lambda x: -hd2.box_area(x[0]["bbox"])):
-            kps_box = c["verified"]["kpsBbox"]
-            why, b = htt_taken_conflict(c["bbox"], kps_box, taken)
-            if why:
-                c["stage"] = "dedupe_post"
-                c["dropReason"] = ("接受后去重：同手重复框（21 点包围盒判据 %s），已有框 %s"
-                                   % (why, [round(float(v), 1) for v in b]))
-                self._reject("dedupe_post", rej)
-                stats["dedupePost"] += 1
-                self.counters["dedupePost"] += 1      # 计数器（spawn 汇总里可读到非零即说明去了重）
+        claims = [{"bbox": t["bbox"], "kpsBox": htt_kps_bbox(t["kps21"], w, h), "kind": "track",
+                   "_cred": htt_track_cred(t), "trackId": t["id"]}
+                  for t in self.tracks if t["misses"] == 0]
+        claims += [{"bbox": c["bbox"], "kpsBox": c["verified"]["kpsBbox"], "kind": "cand",
+                    "verified": c["verified"], "score": c["score"], "cand": c, "rec": rec}
+                   for c, rec in accepted]
+        kept_claims, dropped_claims = htt_dedupe_claims(claims)
+        for lose, win, why, reason in dropped_claims:
+            c = lose.get("cand")
+            if c is None:                              # 被顶掉的是 track（本帧还没 spawn 的候选更可信）
                 continue
+            c["stage"], c["dedupe_keep_reason"] = "dedupe_post", reason
+            c["dropReason"] = ("接受后去重：同手重复框（21 点包围盒判据 %s），保留更可信的 %s"
+                               "（裁决依据 %s）" % (why, [round(float(v), 1) for v in win["bbox"]],
+                                                  reason))
+            # 诊断（3）：丢掉的那个其实**已经过了闸门** —— 这正是「真手被吞」的风险指标，非零要看归因
+            c["dedupe_lost_hand_risk"] = True
+            self._keep_reason(reason, stats)
+            self.counters["dedupeLostHandRisk"] += 1
+            stats["dedupeLostHandRisk"] += 1
+            self._reject("dedupe_post", rej)
+            stats["dedupePost"] += 1
+            self.counters["dedupePost"] += 1          # 计数器（spawn 汇总里可读到非零即说明去了重）
+        for claim in kept_claims:
+            c = claim.get("cand")
+            if c is None:
+                continue
+            kps_box = claim["kpsBox"]
             occupied = len([t for t in self.tracks if t["misses"] < MISS_KILL])
             if occupied >= MAX_TRACKS:
                 stale = [t for t in self.tracks if MISS_DETECT <= t["misses"] < MISS_KILL]
@@ -1165,8 +1393,7 @@ class HttTracker:
                 worst["misses"] = MISS_KILL
                 self.counters["evictedStale"] += 1
             c["stage"], c["dropReason"] = "accepted", None
-            taken.append((c["bbox"], kps_box))
-            c["trackId"] = self._spawn(rec, c["bbox"], round(float(c["score"]), 4))["id"]
+            c["trackId"] = self._spawn(claim["rec"], c["bbox"], round(float(c["score"]), 4))["id"]
             stats["spawned"] += 1
         for why, n in rej.items():
             self.counters["spawnRejected"][why] = self.counters["spawnRejected"].get(why, 0) + n
@@ -1415,26 +1642,36 @@ class HttTracker:
                                "hn": tr.get("handednessLabel"), "hnRaw": tr.get("handednessRawLabel"),
                                "hnVote": tr.get("vote"),
                                "dropReason": rec["dropReason"], "pose_ms": rec["pose_ms"]})
-        # track 级接受后再去重：本帧两只 track 都过了闸门但框重叠（同一只手）→ 只留面积大的，另一只
-        # 立即摘除（misses 直接打满）。历史遗留的重复 track 不会继续占槽位、也不会在 handCount 里出两只。
+        # track 级接受后再去重：本帧两只 track 都过了闸门但框重叠（同一只手）→ 按可信度留一个（都过了
+        # 闸门 → 比 kpsScoreMean，再 det 分、面积），另一只立即摘除（misses 直接打满）。历史遗留的重复
+        # track 不会继续占槽位、也不会在 handCount 里出两只。
         dup = []
+        claims = [{"bbox": t["bbox"], "track": t, "_cred": htt_track_cred(t)}
+                  for t in self.tracks if t["misses"] == 0]
         kept_boxes = []
-        for t in sorted([t for t in self.tracks if t["misses"] == 0],
-                        key=lambda x: -hd2.box_area(x["bbox"])):
-            why = None
-            for b in kept_boxes:
-                why = htt_conflict(t["bbox"], b)
-                if why:
-                    break
-            if why:
-                t["misses"] = MISS_KILL
-                t["dropReason"] = "同手重复框（%s），立即摘除" % why
-                dup.append({"id": t["id"], "why": why, "bbox": t["bbox"]})
-                track_diag.append({"id": t["id"], "stage": "dedupe_track", "bbox": t["bbox"],
-                                   "accepted": False, "misses": t["misses"],
-                                   "dropReason": t["dropReason"]})
+        for cl in sorted(claims, key=lambda x: tuple(-v for v in htt_dedupe_key(x))):
+            other = next((k for k in kept_boxes if htt_conflict(cl["bbox"], k["bbox"])), None)
+            if other is None:
+                kept_boxes.append(cl)
                 continue
-            kept_boxes.append(t["bbox"])
+            win, lose, reason = htt_dedupe_pick(cl, other)
+            if win is cl:
+                kept_boxes[kept_boxes.index(other)] = cl
+            t = lose["track"]
+            t["misses"] = MISS_KILL
+            t["dedupe_keep_reason"] = reason
+            t["dropReason"] = ("同手重复框，按可信度保留 track#%d（裁决依据 %s：先比连续命中 hits、"
+                               "再比 kpsScoreMean、det 分、面积），本 track 立即摘除"
+                               % (win["track"]["id"], reason))
+            dup.append({"id": t["id"], "why": t["dropReason"], "bbox": t["bbox"]})
+            track_diag.append({"id": t["id"], "stage": "dedupe_track", "bbox": t["bbox"],
+                               "accepted": False, "misses": t["misses"],
+                               "dedupe_keep_reason": reason,
+                               "keptTrackId": win["track"]["id"],
+                               "dropReason": t["dropReason"]})
+            # 被摘掉的那只本帧是**过了闸门**的（misses==0）→ 记进「丢掉过闸门候选」的风险计数
+            self._keep_reason(reason)
+            self.counters["dedupeLostHandRisk"] += 1
         self.counters["dedupeTracks"] += len(dup)
         # —— 检测触发：多档 + 冷却 + 丢失兜底 ——
         # ①无 track 立即 ②有效 track（misses<MISS_DETECT）< 2 且距上次检测 ≥ DET_COOLDOWN ③定期 ≥15
@@ -1488,6 +1725,10 @@ class HttTracker:
                                 "linked": dstats["linked"], "spawned": dstats["spawned"],
                                 "dedupePre": dstats["dedupePre"], "dedupePost": dstats["dedupePost"],
                                  "dedupePrePose": dstats.get("dedupePrePose", 0),
+                                "dedupeClusters": dstats.get("dedupeClusters", 0),
+                                "dedupeKeepReason": dict(dstats.get("dedupeKeepReason")
+                                                          or htt_empty_keep_reason()),
+                                "dedupeLostHandRisk": dstats.get("dedupeLostHandRisk", 0),
                                 "spawnRejected": dstats["spawnRejected"],
                                 "areaTruncated": dstats["areaTruncated"], "cands": cand_diag})
             if dstats["capDropped"]:
@@ -1565,6 +1806,12 @@ class HttTracker:
                 "spawn": {"attempt": self.counters["spawnAttempt"],
                           "ok": self.counters["spawnOk"],
                           "rejected": dict(self.counters["spawnRejected"])},
+                # 去重诊断（3）：保留依据分布 gate/score/det/area + 「丢掉的那个其实过了闸门」的风险计数
+                "dedupe": {"clusters": (dstats or {}).get("dedupeClusters", 0),
+                           "prePose": (dstats or {}).get("dedupePrePose", 0),
+                           "post": (dstats or {}).get("dedupePost", 0),
+                           "keepReason": dict(self.counters["dedupeKeepReason"]),
+                           "lostHandRisk": self.counters["dedupeLostHandRisk"]},
                 "total_ms": round((time.perf_counter() - t_all) * 1000.0, 3),
                 "kfState": kf_state, "predErrPx": errs, "lostFrames": lost_now,
                 "rescueAttempts": rescue["attempts"], "rescueOk": rescue["ok"],

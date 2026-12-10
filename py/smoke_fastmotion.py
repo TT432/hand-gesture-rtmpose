@@ -55,6 +55,8 @@ SFM_PHOTO = {"clean": (1.0, 0.0), "blur": (1.0, 0.0), "dark": (0.7, -40.0)}
 # 验收线（**不许为了过而调低**）：60 帧用例 clean ≥57；模糊/偏暗 ≥45/60。30 帧用例按同比例折算。
 SFM_MIN_CLEAN = {60: 57, 30: 27}
 SFM_MIN_DEGRADED = {60: 45, 30: 23}
+# 本轮任务书给的偏暗单手线（30 帧 ≥27）：只作为报告里的对照列，不新增硬线（30 帧用例的档位线仍是 23）。
+SFM_TASK_LINE_30 = 27
 SFM_POSES_MEDIAN_MAX = 4
 SFM_TOTAL_MS_MAX = 12.0
 SFM_STATIC_FRAMES = 30
@@ -168,6 +170,10 @@ def sfm_run(det, pose, thr, geom, frames, tags, warm_img=None):
             "lostFullDetectFrames": tracker.counters["lostFullDetectFrames"],
             "dedupePrePose": tracker.counters.get("dedupePrePose", 0),
             "dedupePost": tracker.counters["dedupePost"],
+            # 去重裁决诊断（3）：保留依据分布 gate/score/det/area + 「丢掉的那个其实过了闸门」的风险计数
+            "dedupeClusters": tracker.counters.get("dedupeClusters", 0),
+            "dedupeKeepReason": dict(tracker.counters.get("dedupeKeepReason") or {}),
+            "dedupeLostHandRisk": tracker.counters.get("dedupeLostHandRisk", 0),
             "kfStates": dict(tracker.counters["kfStates"]),
             "lostFrames": dict(sorted(tracker.counters["lostFrames"].items(),
                                       key=lambda kv: int(kv[0]))),
@@ -276,6 +282,13 @@ def sfm_case(det, pose, thr, geom, plan, cond):
         out["framesWith1Last30"] = sum(1 for n in run["handCounts"][30:] if n == 1)
     got = run["framesWith1"] if plan["want"] == "one" else run["framesWith2"]
     need = (SFM_MIN_CLEAN if cond == "clean" else SFM_MIN_DEGRADED)[plan["frames"]]
+    # 前 30 帧的同口径折算（本报告不设新硬线）：60 帧单手用例的前 30 帧就是「偏暗单手 30 帧档」，
+    # 单列出来才能对着「≥27/30」这条验收线逐档核对，而不是拿 60 帧的数字顶替。
+    n30 = min(SFM_STATIC_FRAMES, plan["frames"])
+    want_n = 1 if plan["want"] == "one" else 2
+    out["first30"] = {"frames": n30, "got": sum(1 for n in run["handCounts"][:n30] if n == want_n),
+                      "tierNeed": (SFM_MIN_CLEAN if cond == "clean" else SFM_MIN_DEGRADED)[n30],
+                      "taskLine": SFM_TASK_LINE_30}
     out.update({"got": got, "need": need, "pass": got >= need})
     return out
 
@@ -711,7 +724,11 @@ def sfm_main():
                          "dedupePrePose": {c: {cond: res["cases"][c][cond]["dedupePrePose"]
                                                for cond in SFM_CONDITIONS} for c in plans},
                          "dedupePost": {c: {cond: res["cases"][c][cond]["dedupePost"]
-                                            for cond in SFM_CONDITIONS} for c in plans}}
+                                            for cond in SFM_CONDITIONS} for c in plans},
+                         "dedupeKeepReason": {c: {cond: res["cases"][c][cond]["dedupeKeepReason"]
+                                                  for cond in SFM_CONDITIONS} for c in plans},
+                         "dedupeLostHandRisk": {c: {cond: res["cases"][c][cond]["dedupeLostHandRisk"]
+                                                    for cond in SFM_CONDITIONS} for c in plans}}
         res["ok"] = all(bool(v) for v in res["checks"].values())
         res["summary"] = {case: {cond: {"got": res["cases"][case][cond]["got"],
                                         "want": res["cases"][case][cond]["want"],
@@ -757,7 +774,7 @@ def sfm_main():
     out = {"ok": res["ok"], "checks": res.get("checks"), "errors": res["errors"],
            "tiers": {case: {cond: {k: res["cases"][case][cond].get(k) for k in
                                    ("frames", "got", "want", "need", "posesMedian",
-                                    "medianTotalMs")}
+                                    "medianTotalMs", "first30")}
                             for cond in SFM_CONDITIONS}
                      for case in ("static2_30", "fast60", "fast100", "two40")
                      if case in res.get("cases")},
