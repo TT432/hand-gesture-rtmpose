@@ -40,7 +40,7 @@ DET_ONNX = os.path.join(HERE, "models", "rtmdet_hand.onnx")
 DET_ENGINE = os.path.join(HERE, "engines", "rtmdet_hand_fp16.engine")
 PRE_NMS_ONNX = os.path.join(HERE, "engines", "rtmdet_hand_pre_nms.onnx")
 POSE_ENGINE = os.path.join(HERE, "engines", "end2end_fp16.engine")
-IMG = os.path.join(ROOT, "tests", "fixtures", "hand.png")
+IMG = os.path.join(HERE, "fixtures", "hand.png")      # 仓库内夹具（旧路径 tests/fixtures 已不存在）
 DEV = os.path.join(ROOT, ".dev")
 SYNTH = os.path.join(DEV, "fixtures", "J_blur_880x660_s85_120_rot.png")      # 既有双手合成图
 SYNTH_PORTRAIT = os.path.join(DEV, "fixtures", "two_hands.png")              # 482x618 竖幅双手图
@@ -490,7 +490,10 @@ def run(det, pose, img, tag, thr, geom, truths=None, windows=True, plan=None):
            "posesUsed": poses_used,
            "total_ms": round((time.perf_counter() - t_all) * 1000.0, 3),
            "diagnostics": {"windows": diag_windows,
-                           "windowOverlap": window_overlap(img)},
+                           "windowOverlap": window_overlap(img),
+                           # 与 py/hand_track_two.py 的 diagnostics 契约统一：detect 模式没有 track，
+                           # 但这两个键必须存在且为空列表（调用方 camera_two_hand_check 会一起读）。
+                           "tracks": [], "pruned": []},
            "passes": [{k: d[k] for k in ("window", "rect", "det_ms", "rows", "scoreMax", "scale",
                                          "poses")} for d in diag_windows]}
     if len(hands) == 2:
@@ -958,7 +961,7 @@ def main():
                        "inputShape": pose.input_shape, "outNames": pose.out_names}
         run(det, pose, base, "warmup", thr, geom, windows=False)   # 会话首次前向不计时
 
-        single = run(det, pose, base, "tests/fixtures/hand.png", thr, geom)
+        single = run(det, pose, base, "py/fixtures/hand.png", thr, geom)
         print(json.dumps(compact(single), ensure_ascii=True), flush=True)
         canvas = load(SYNTH)
         two = run(det, pose, canvas, _rel(SYNTH), thr, geom, truths=SYNTH_TRUTH)
@@ -1016,7 +1019,7 @@ def main():
             edge_recs = []
 
         res["parity"] = parity_report(det, [(t, i) for t, i in
-                                            (("tests/fixtures/hand.png", base),
+                                            (("py/fixtures/hand.png", base),
                                              ("J_blur_880x660(双手)", canvas),
                                              ("edge_right_1280x720", edge_img)) if i is not None])
         det_ort = Detector(backend="ort")

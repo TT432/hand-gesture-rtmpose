@@ -130,11 +130,24 @@ def cthc_mode(mode=None):
 
 
 def cthc_engine(mode, det, pose, thr, geom):
-    """按模式给出逐帧函数：track 走有状态跟踪器（同一实例跨帧记住 track），detect 走旧窗口方案。"""
+    """按模式给出逐帧函数：track 走有状态跟踪器（同一实例跨帧记住 track），detect 走旧窗口方案。
+
+    track 模式带 reset()：warmup 帧会把首帧喂进有状态 tracker，陈旧 track 会被带进正式采集（倒计时
+    结束后那个 track 仍是热身的），所以 warmup 之后重建一个干净的 tracker——会话已建好，重建只是把
+    track 表与计数器归零。
+    """
     if mode == "track":
-        tracker = htt.HttTracker(det, pose, thr, geom)
-        return {"mode": mode, "frame": lambda img, tag: tracker.frame(img, tag)}
-    return {"mode": mode, "frame": lambda img, tag: hd2.run(det, pose, img, tag, thr, geom)}
+        box = {"tracker": htt.HttTracker(det, pose, thr, geom)}
+
+        def frame(img, tag):
+            return box["tracker"].frame(img, tag)
+
+        def reset():
+            box["tracker"] = htt.HttTracker(det, pose, thr, geom)
+
+        return {"mode": mode, "frame": frame, "reset": reset}
+    return {"mode": mode, "frame": lambda img, tag: hd2.run(det, pose, img, tag, thr, geom),
+            "reset": lambda: None}
 
 
 def cthc_frame_record(rec, idx):
@@ -152,6 +165,11 @@ def cthc_frame_record(rec, idx):
                       "kps_mean": hh["kpsScoreMean"], "window": hh.get("window"),
                       "clipped": hh.get("clipped")})
     windows = rec["diagnostics"]["windows"]
+    diag = rec.get("diagnostics") or {}
+    # diagnostics 契约：两种模式都提供 tracks / pruned（detect 模式为同形的空列表），这里仍用 .get()
+    # 防御，避免旧版 rec 或未来字段调整时首帧就 KeyError。
+    tracks = diag.get("tracks") or []
+    pruned = diag.get("pruned") or []
     return {"i": idx, "hands": hands, "det_ms": rec["det_ms"], "pose_ms": rec["pose_ms"],
             "total_ms": rec["total_ms"], "windows_run": rec["windowsPasses"],
             "windows_used": rec["windows_used"], "hit_mode": rec["hitMode"],
@@ -159,8 +177,8 @@ def cthc_frame_record(rec, idx):
             "poses": int(rec.get("posesUsed", sum(d["poses"] for d in windows))),
             "track_count": rec.get("trackCount"),
             "second_miss_reason": rec.get("secondTrackMissReason"),
-            "track_misses": [[t["id"], t["misses"]] for t in rec["diagnostics"]["tracks"]],
-            "pruned": [p["id"] for p in rec["diagnostics"]["pruned"]],
+            "track_misses": [[t["id"], t["misses"]] for t in tracks],
+            "pruned": [p["id"] for p in pruned],
             "stop_reason": rec["stopReason"],
             "cand_reasons": [[d["window"],
                               [[round(c["score"], 4), "".join(c["clipped"]),
@@ -341,6 +359,9 @@ def cthc_run(res, mode=None):
         if f0 is None:
             return cthc_finish(res, "摄像头已打开但读不到首帧（驱动给了空帧）", CTHC_EXIT_CAM_FAIL)
         engine["frame"](cv2.cvtColor(f0, cv2.COLOR_BGR2RGB), "warmup")   # 会话首次前向不计时
+        if mode == "track":
+            engine["reset"]()                     # 热身帧的 track 不许带进正式采集
+            res["notes"].append("warmup 后重建 HttTracker：热身帧的 track 与计数器已清零")
 
         print("请把两只手举到画面里（%d 秒倒计时）" % CTHC_COUNTDOWN_S, flush=True)
         t_end = time.perf_counter() + CTHC_COUNTDOWN_S
@@ -418,6 +439,7 @@ def cthc_run(res, mode=None):
         if res["frames_track_count"]:
             res["second_track_miss_reasons"] = cthc_second_miss_reasons(frames)
         try:
+            os.makedirs(os.path.dirname(CTHC_REPORT), exist_ok=True)   # .dev/ 未入库，克隆后可能不存在
             with open(CTHC_REPORT, "w", encoding="utf-8") as fh:
                 json.dump({"mode": mode, "detector": res.get("detector"), "frames": frames,
                            "summary": {k: res.get(k) for k in

@@ -13,10 +13,29 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_DIR = os.path.join(ROOT, "py", "models")
+# 缓存按键**确切文件名**判断：py/models/ 里同时存在检测模型 rtmdet_hand.onnx 与关键点模型 end2end.onnx
+# （zip 内条目名就叫 end2end.onnx，py/trt_build.py 只认这个名字）。旧口径「目录里存在任何 .onnx 就算
+# 缓存」会让先跑 py/hand_det_fetch.py 的克隆永远拿不到 end2end.onnx → trt_build 必败。
+ONNX_NAME = "end2end.onnx"
 SDK_INDEX = "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/"
 DIRECT_ZIP = ("rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320.zip")
 BUDGET_SEC = 85.0
 CHUNK = 64 * 1024
+
+
+def cache_state(models_dir=None):
+    """关键点模型缓存状态：只看确切文件名 ONNX_NAME，且要求非零字节。"""
+    d = models_dir or MODELS_DIR
+    path = os.path.join(d, ONNX_NAME)
+    size = os.path.getsize(path) if os.path.isfile(path) else 0
+    others = []
+    if os.path.isdir(d):
+        try:
+            others = sorted(f for f in os.listdir(d) if f.endswith(".onnx"))
+        except OSError:
+            others = []
+    return {"name": ONNX_NAME, "path": path, "cached": size > 0, "bytes": size,
+            "modelsDir": d, "otherOnnx": others}
 
 
 def pick_zip():
@@ -41,10 +60,10 @@ def main():
            "sha256": None, "onnx": None, "error": None}
     try:
         os.makedirs(MODELS_DIR, exist_ok=True)
-        done = [f for f in os.listdir(MODELS_DIR) if f.endswith(".onnx")]
-        if done:
-            out.update({"ok": True, "stage": "cached", "complete": True,
-                        "onnx": os.path.join(MODELS_DIR, done[0])})
+        state = cache_state()
+        out["cache"] = state
+        if state["cached"]:
+            out.update({"ok": True, "stage": "cached", "complete": True, "onnx": state["path"]})
             print(json.dumps(out, ensure_ascii=True))
             return
 

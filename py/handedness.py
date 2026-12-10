@@ -13,7 +13,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-IMG_DEFAULT = os.path.join(ROOT, "tests", "fixtures", "hand.png")
+IMG_DEFAULT = os.path.join(ROOT, "py", "fixtures", "hand.png")   # 仓库内夹具（旧路径 tests/fixtures 已不存在）
 
 WRIST, THUMB_CMC = 0, 1
 MCP_INDEX, MCP_MIDDLE, MCP_PINKY = 5, 9, 17
@@ -118,6 +118,9 @@ def main():
            "selfTest": "mirror", "image_result": None, "mirrored_result": None,
            "flipped": None, "error": None}
     try:
+        if not os.path.isfile(IMG_DEFAULT):
+            raise RuntimeError("夹具缺失：%s（单手图应在仓库 py/fixtures/hand.png，请确认 clone 完整）"
+                               % os.path.relpath(IMG_DEFAULT, ROOT).replace("\\", "/"))
         with Image.open(IMG_DEFAULT) as pil:
             img = np.asarray(pil.convert("RGB"))
         width = int(img.shape[1])

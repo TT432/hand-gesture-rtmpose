@@ -23,6 +23,14 @@ import time
 import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.join(ROOT, "py")
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+# 与推理侧共用同一套 DLL 路径解析（py/trt_backend.py）：trt_dll_dir.txt 首行 →
+# <ROOT>/third_party/TensorRT/{bin,lib} → PATH 兜底。本文件不再另写一份绝对路径，
+# 换目录 clone 后构建与推理仍指向同一处 SDK。
+from trt_backend import trt_cuda_dirs, trt_register_dll       # noqa: E402
+
 MODELS_DIR = os.path.join(ROOT, "py", "models")
 ENGINES_DIR = os.path.join(ROOT, "py", "engines")
 ONNX = os.path.join(MODELS_DIR, "end2end.onnx")
@@ -30,11 +38,6 @@ FP16_ONNX = os.path.join(ENGINES_DIR, "end2end_fp16.onnx")
 WORKSPACE_BYTES = 1 << 30
 INPUT_SHAPE = (1, 3, 256, 256)
 PRECISIONS = ("fp32", "fp16")
-CUDA_BIN = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6\bin"
-_DLL_DIR_FILE = os.path.join(ROOT, "py", "trt_dll_dir.txt")
-_DLL_CANDIDATES = (r"E:\____手势识别\third_party\TensorRT\bin",
-                   r"E:\____手势识别\third_party\TensorRT\lib",
-                   r"C:\Program Files\TensorRT\bin", r"C:\Program Files\TensorRT\lib")
 _SELF = "py/trt_build.py:%d"
 
 
@@ -68,47 +71,21 @@ def _err(stage, exc, where=None):
 
 
 def _resolve_trt_dll_dir():
-    """优先 py/trt_dll_dir.txt 首行，否则按序探测候选目录；命中含 nvinfer*.dll 的目录即注册。"""
-    cands, tried = [], []
-    try:
-        with open(_DLL_DIR_FILE, "r", encoding="utf-8-sig") as fh:
-            first = (fh.readline() or "").strip().strip('"').strip("'")
-        if first:
-            cands.append((os.path.expanduser(os.path.expandvars(first)), "trt_dll_dir.txt"))
-        else:
-            tried.append(_DLL_DIR_FILE + " 首行为空")
-    except OSError as exc:
-        tried.append("%s: %s" % (_DLL_DIR_FILE, getattr(exc, "strerror", None) or type(exc).__name__))
-    cands.extend((d, "candidate") for d in _DLL_CANDIDATES)
-    for path, origin in cands:
-        if not os.path.isdir(path):
-            tried.append(path + " 不存在")
-            continue
-        hits = sorted(glob.glob(os.path.join(path, "nvinfer*.dll")))
-        if not hits:
-            tried.append(path + " 无 nvinfer*.dll")
-            continue
-        try:
-            handle = os.add_dll_directory(path)           # 句柄活到进程结束
-        except (OSError, AttributeError):
-            handle = None
-        os.environ["PATH"] = path + os.pathsep + os.environ.get("PATH", "")
-        return {"dir": path, "source": origin, "nvinfer": [os.path.basename(h) for h in hits],
-                "handle": handle, "tried": tried}
-    return {"dir": None, "source": None, "nvinfer": [], "handle": None, "tried": tried}
+    """DLL 目录解析直接复用 trt_backend.trt_register_dll()（同一份候选与注册逻辑）。"""
+    info = trt_register_dll()
+    return {"dir": info["dir"], "source": info["source"], "nvinfer": info["nvinfer"],
+            "registered": info.get("registered"), "tried": info["tried"]}
 
 
 _DLL = _resolve_trt_dll_dir()
 
 
 def _cuda_dirs():
-    out = [CUDA_BIN]
-    for key in ("CUDA_PATH", "CUDA_PATH_V12_6"):
-        if os.environ.get(key):
-            out.append(os.path.join(os.environ[key], "bin"))
+    """cudart / TRT 搜索目录：trt_backend.trt_cuda_dirs（CUDA_BIN、CUDA_PATH*、TRT 目录）+ tensorrt 包目录。"""
+    out = list(trt_cuda_dirs(_DLL["dir"]))
     out.extend(glob.glob(os.path.join(ROOT, ".venv-trt", "Lib", "site-packages", "tensorrt*")))
     if _DLL["dir"]:
-        out.extend([_DLL["dir"], os.path.dirname(_DLL["dir"])])
+        out.append(os.path.dirname(_DLL["dir"]))
     seen, uniq = set(), []
     for d in out:
         if d and os.path.isdir(d) and d.lower() not in seen:

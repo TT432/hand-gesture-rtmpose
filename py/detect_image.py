@@ -16,6 +16,10 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMG_DEFAULT = os.path.join(ROOT, "py", "fixtures", "hand.png")
 MODELS_DIR = os.path.join(ROOT, "py", "models")
+# py/models/ 里同时放检测模型 rtmdet_hand.onnx 与关键点模型 end2end.onnx，缓存判断只认确切文件名
+# （zip 内条目名 = end2end.onnx，py/trt_build.py 也只读这个名字）；旧口径取 existing[0] 会把检测
+# onnx 当成关键点模型返回，run_onnx 直接跑错模型。
+KEYPOINT_ONNX_NAME = "end2end.onnx"
 SDK_INDEX = "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/"
 DIRECT_ZIP = ("rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320.zip")
 INPUT_SIZE = 256
@@ -37,15 +41,38 @@ def _http_get(url, timeout=120):
         return resp.status, resp.read()
 
 
-def ensure_model():
-    """在官方 onnx_sdk 目录里挑 hand5 的 RTMPose zip，下载并解压到 py/models/。"""
+def keypoint_cached(models_dir=None):
+    """关键点模型缓存状态：只看确切文件名 KEYPOINT_ONNX_NAME，且要求非零字节。"""
+    d = models_dir or MODELS_DIR
+    path = os.path.join(d, KEYPOINT_ONNX_NAME)
+    size = os.path.getsize(path) if os.path.isfile(path) else 0
+    others = []
+    if os.path.isdir(d):
+        try:
+            others = sorted(f for f in os.listdir(d) if f.endswith(".onnx"))
+        except OSError:
+            others = []
+    return {"name": KEYPOINT_ONNX_NAME, "path": path, "cached": size > 0, "bytes": size,
+            "modelsDir": d, "otherOnnx": others}
+
+
+def ensure_model(models_dir=None, download=True):
+    """在官方 onnx_sdk 目录里挑 hand5 的 RTMPose zip，下载并解压到 py/models/。
+
+    models_dir 可指向临时目录（自检用）；download=False 时只做缓存判断、不联网。
+    """
+    d = models_dir or MODELS_DIR
     info = {"indexUrl": SDK_INDEX, "http": None, "bytes": 0, "sha256": None, "zip": None,
-            "onnx": None, "cached": False}
-    os.makedirs(MODELS_DIR, exist_ok=True)
-    existing = [f for f in os.listdir(MODELS_DIR) if f.endswith(".onnx")]
-    if existing:
-        info.update({"cached": True, "onnx": os.path.join(MODELS_DIR, existing[0])})
+            "onnx": None, "cached": False, "modelsDir": d, "downloaded": False}
+    state = keypoint_cached(d)
+    info["cache"] = state
+    if state["cached"]:
+        info.update({"cached": True, "onnx": state["path"]})
         return info
+    if not download:
+        info["skipped"] = "cache miss（%s 不存在或为 0 字节）且 download=False，未联网" % state["name"]
+        return info
+    os.makedirs(d, exist_ok=True)
 
     status, body = _http_get(SDK_INDEX)
     info["indexHttp"] = status
@@ -67,10 +94,11 @@ def ensure_model():
         if not names:
             raise RuntimeError("zip has no .onnx: " + ",".join(zf.namelist()[:20]))
         name = sorted(names, key=len)[0]
-        target = os.path.join(MODELS_DIR, os.path.basename(name))
+        target = os.path.join(d, KEYPOINT_ONNX_NAME)      # 统一落成 trt_build 认的确切文件名
         with open(target, "wb") as fh:
             fh.write(zf.read(name))
     info["onnx"] = target
+    info["downloaded"] = True
     return info
 
 

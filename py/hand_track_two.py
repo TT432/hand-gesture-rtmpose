@@ -97,10 +97,12 @@ PREGATE_MIN_AREA = 0.0008
 # 只在「已有 2 个有效 track」时保持 0.07，防止满员时被低分伪框顶掉。
 SPAWN_SCORE_THR = 0.05
 FULL_SCORE_THR = hd2.DET_SCORE_THR
-SINGLE = os.path.join(HERE, "fixtures", "hand.png")
-TWO = os.path.join(ROOT, ".dev", "fixtures", "J_blur_880x660_s85_120_rot.png")   # 既有旋转双手合成图
-EDGES = os.path.join(ROOT, ".dev", "fixtures", "hand_two_edges_1280x720.png")     # 中性灰底双手图
-EDGES_TRUTH = os.path.join(ROOT, ".dev", "hand_two_edges_truth.json")
+SINGLE = os.path.join(HERE, "fixtures", "hand.png")                              # 仓库内单手夹具
+# 双手夹具：中性灰底双手图在仓库内；J_blur 是合成生成物（不在仓库里），只能在 .dev/fixtures/ 找到。
+# 旧版把两者都写成 .dev/fixtures/ 绝对路径，外部 clone 直接 FileNotFoundError。
+EDGES_NAME = "hand_two_edges_1280x720.png"
+TWO_NAME = "J_blur_880x660_s85_120_rot.png"
+EDGES_TRUTH_NAME = "hand_two_edges_truth.json"
 REPORT = os.path.join(ROOT, ".dev", "hand_track_two_report.json")
 SEQ_FRAMES = 30
 SEQ_MIN_TWO = 27                # 30 帧里至少 27 帧凑齐两只手
@@ -196,6 +198,42 @@ def htt_dedupe(items, key="bbox"):
         else:
             kept.append(it)
     return kept, dropped
+
+
+def htt_taken_conflict(bbox, kps_box, taken):
+    """候选框与 taken（已有健康 track / 已确认候选的 bbox + 21 点包围盒）是否同一只手。
+
+    返回 (原因, 已占用手框) 或 (None, None)。判断三向都看：候选检测框 vs 已占框、候选 21 点包围盒 vs
+    已占 21 点包围盒、已占 21 点包围盒 vs 候选 21 点包围盒（同一只手会同时出紧手框与手+手臂大框）。
+    """
+    for b, kb in taken:
+        why = (htt_conflict(bbox, b) or htt_conflict(kps_box, kb)
+               or htt_conflict(kb, kps_box))
+        if why:
+            return why, b
+    return None, None
+
+
+def htt_track_linkable(tr):
+    """该 track 是否参与检测候选的 IoU 关联。
+
+    misses 已达 MISS_KILL 的 track 本帧就是僵尸（prune 在 _detect_acquire 之后才执行），不许参与关联：
+    否则同位置新候选走 else 分支只是把僵尸 bbox 更新一下并 continue（不进 fresh），僵尸随后被删，
+    有效候选被吞。自检 py/smoke_fixes.py 用 htt_track_linkable=lambda tr: True 复现修复前口径。
+    """
+    return tr["misses"] < MISS_KILL
+
+
+def htt_occupied_slots(accepted, taken):
+    """已接受候选实际占用的槽位数：与 taken（健康 track + 已确认候选）冲突的框本帧必被 dedupe_post
+    摘掉，不能算占位（旧口径 len(accepted) 让重复大框把真第二只手挡在 "full" 之外，连 pose 都不做）。"""
+    return len([x for x in accepted
+                if not htt_taken_conflict(x[0]["bbox"], x[0]["verified"]["kpsBbox"], taken)[0]])
+
+
+def htt_occupied_legacy(accepted, taken):              # noqa: ARG001 - 只给自检做 A/B 对照
+    """修复前口径：所有已 accepted 的候选都占槽位（供 py/smoke_fixes.py 复现「槽位被重复框占满」）。"""
+    return len(accepted)
 
 
 def htt_stub_det(boxes, scores):
@@ -347,7 +385,12 @@ class HttTracker:
         fresh, linked = [], 0
         for c in pool:
             best, best_iou = None, 0.0
+            # 只与「还活着」的 track 关联：本帧 pose 刚把 track 累到 misses ≥ MISS_KILL（或 dedupe_track
+            # 直接打满）时它已经是僵尸，prune 在本函数之后才执行；若让它参与关联，同位置的新检测候选会走
+            # else 分支更新僵尸 bbox 并 continue（不进 fresh），10 行后僵尸被删 → 有效候选被吞。
             for tr in self.tracks:
+                if not htt_track_linkable(tr):
+                    continue
                 iou = htt_iou(c["bbox"], tr["bbox"])
                 if iou > best_iou:
                     best, best_iou = tr, iou
@@ -370,12 +413,17 @@ class HttTracker:
         stats = {"rows": meta["rows"], "scoreMax": meta["scoreMax"], "det_ms": meta["det_ms"],
                  "scoreThr": thr, "pool": len(pool), "linked": linked, "fresh": len(fresh),
                  "verified": 0, "spawned": 0, "dedupePre": len(pre_dropped), "dedupePost": 0,
+                 "pose_ms": 0.0,                      # 候选验证花掉的 pose 耗时，记进 frame() 的 pose_ms
                  "areaTruncated": max(0, len(fresh) - CAND_VERIFY_MAX), "capDropped": []}
         for c in fresh[CAND_VERIFY_MAX:]:
             c["stage"] = "area_trunc"
             c["dropReason"] = "面积降序第 %d 名之后（只验前 %d 个）" % (CAND_VERIFY_MAX, CAND_VERIFY_MAX)
         accepted = []
         evicted = []
+        # taken = 已确认的占位：健康 track（misses==0）与被接受的候选，都是 (bbox, 21 点包围盒)。
+        # 占位前先按它做冲突检查——同一只手的重复框不许把槽位占掉（旧口径把「已 accepted 但尚未过
+        # dedupe_post 的候选」也算进 occupied，真第二只手因此被 "full" 直接丢弃，连 pose 都不做）。
+        taken = [(t["bbox"], htt_kps_bbox(t["kps21"], w, h)) for t in self.tracks if t["misses"] == 0]
         for c in fresh[:CAND_VERIFY_MAX]:
             if poses >= POSE_CAP_FRAME:
                 c["stage"], c["dropReason"] = "pose_cap", "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME
@@ -385,7 +433,10 @@ class HttTracker:
             # 槽位：没有可让位的半死 track（连续 miss ≥ MISS_DETECT）才算真的满，此时不花 pose 直接丢；
             # 有半死 track 时先验证候选，等它过了同手去重再决定让位（避免「同一只手的重复框」把正在
             # 保活的那只顶掉——正是这个顺序让遮挡用例里的 track 提前被 prune）。
-            occupied = len([t for t in self.tracks if t["misses"] < MISS_KILL]) + len(accepted)
+            # 占位计数只算「不与 taken 冲突」的已接受候选：与已有手冲突的重复框本帧必然被 dedupe_post
+            # 摘掉，让它占槽位等于把真手挡在 pose 之外。
+            kept_dup = htt_occupied_slots(accepted, taken)
+            occupied = len([t for t in self.tracks if t["misses"] < MISS_KILL]) + kept_dup
             if occupied >= MAX_TRACKS and not [t for t in self.tracks
                                                if MISS_DETECT <= t["misses"] < MISS_KILL]:
                 c["stage"], c["dropReason"] = "full", "track 已满 %d 只" % MAX_TRACKS
@@ -394,6 +445,7 @@ class HttTracker:
             rec = htt_pose_record(self.pose, img, c["bbox"], self.thr, self.cand_geom)
             poses += 1
             stats["verified"] += 1
+            stats["pose_ms"] += rec["pose_ms"]
             kps_box = htt_kps_bbox(rec["kps21"], w, h)
             c["verified"] = {k: rec[k] for k in ("kpsScoreMean", "kpsMin", "kpsStrong", "accepted",
                                                  "weak", "gate", "pose_ms")}
@@ -412,21 +464,16 @@ class HttTracker:
         # 0.30 左右、包含度 0.35~0.67（bbox 判据挡不住），但 21 点包围盒 IoU 0.91~0.92、小框被大框包含
         # 1.00（.dev/two_hand_keepalive_diag.json 单手 fixture 第 10/20 帧）。只看 bbox 会多出一只假手，
         # 且假手只活 1 帧（下一帧才被 track 级去重摘掉）——单手场景 frames_with_2hands 因此从 0 变 2。
-        taken = [(t["bbox"], htt_kps_bbox(t["kps21"], w, h)) for t in self.tracks if t["misses"] == 0]
         for c, rec in sorted(accepted, key=lambda x: -hd2.box_area(x[0]["bbox"])):
             kps_box = c["verified"]["kpsBbox"]
-            why = None
-            for b, kb in taken:
-                why = (htt_conflict(c["bbox"], b) or htt_conflict(kps_box, kb)
-                       or htt_conflict(kb, kps_box))
-                if why:
-                    break
+            why, b = htt_taken_conflict(c["bbox"], kps_box, taken)
             if why:
                 c["stage"] = "dedupe_post"
                 c["dropReason"] = ("接受后去重：同手重复框（21 点包围盒判据 %s），已有框 %s"
                                    % (why, [round(float(v), 1) for v in b]))
                 self._reject("dedupe_post", rej)
                 stats["dedupePost"] += 1
+                self.counters["dedupePost"] += 1      # 计数器（spawn 汇总里可读到非零即说明去了重）
                 continue
             occupied = len([t for t in self.tracks if t["misses"] < MISS_KILL])
             if occupied >= MAX_TRACKS:
@@ -531,6 +578,7 @@ class HttTracker:
             self.last_detect = self.frame_idx
             dstats, poses, cand_diag = self._detect_acquire(img, poses)
             det_ms += dstats["det_ms"]
+            pose_ms += dstats["pose_ms"]          # 候选验证的 pose 也算进本帧 pose_ms（旧版漏掉）
             windows.append({"window": "full", "rect": [0, 0, self._w, self._h],
                             "det_ms": dstats["det_ms"], "rows": dstats["rows"],
                             "scoreMax": dstats["scoreMax"], "scoreThr": dstats["scoreThr"],
@@ -606,14 +654,36 @@ class HttTracker:
                 "pose_ms": tr.get("pose_ms", 0.0), "handedness": tr["handedness"]}
 
 
+def htt_fixture(name, dev=False):
+    """夹具解析：仓库 py/fixtures/ 优先，其次 .dev/fixtures/（本机运行态，未入库）。
+
+    缺夹具时抛带「已查路径」的 RuntimeError，而不是让 Image.open 抛 FileNotFoundError。
+    """
+    dirs = [os.path.join(HERE, "fixtures")]
+    if dev:
+        dirs.append(os.path.join(ROOT, ".dev", "fixtures"))
+    tried = []
+    for d in dirs:
+        path = os.path.join(d, name)
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+        tried.append(os.path.relpath(path, ROOT).replace("\\", "/"))
+    raise RuntimeError("夹具缺失：%s（已查 %s）；J_blur 合成图先跑 py/hand_detect_two.py 生成到 "
+                       ".dev/fixtures/ 再重跑" % (name, " | ".join(tried)))
+
+
 def htt_load(path):
     with Image.open(path) as pil:
         return np.asarray(pil.convert("RGB"))
 
 
-def htt_blank_hand(img, side, truth_path=EDGES_TRUTH):
+def htt_blank_hand(img, side, truth_path=None):
     """把双手图里 side 那只手贴回去（中性灰底同 seed 重算，逐像素与原图一致）→ 无手画面。"""
-    with open(truth_path, "r", encoding="utf-8") as fh:
+    path = truth_path or os.path.join(ROOT, ".dev", EDGES_TRUTH_NAME)
+    if not os.path.isfile(path):
+        raise RuntimeError("夹具真值缺失：%s（%s）——中性灰底双手图的贴图矩形，缺失时无法回算无手画面"
+                           % (EDGES_TRUTH_NAME, os.path.relpath(path, ROOT).replace("\\", "/")))
+    with open(path, "r", encoding="utf-8") as fh:
         truth = json.load(fh)
     rect = next(t["pasteRect"] for t in truth["truths"] if t["side"] == side)
     bg = hd2._neutral_bg((img.shape[1], img.shape[0]))
@@ -749,7 +819,9 @@ def htt_acceptance(det, pose, thr, geom):
     d 右手遮挡 5 帧：该 track 不被 prune、遮挡结束 2 帧内恢复两只手；
     e 单手 50 帧：触发检测器 ≤15 次。
     """
-    single, two, edges = htt_load(SINGLE), htt_load(TWO), htt_load(EDGES)
+    single = htt_load(SINGLE)
+    two = htt_load(htt_fixture(TWO_NAME, dev=True))
+    edges = htt_load(htt_fixture(EDGES_NAME))
     w = edges.shape[1]
     blank = htt_blank_hand(edges, "right")
     a = htt_acc_run(det, pose, thr, geom, [single] * ACC_SINGLE_30, "accSingle30")
@@ -923,7 +995,7 @@ def main():
         res["single"]["detectFrames"] = sum(1 for r in s if r["detectRan"])
         res["single"]["frames"] = [htt_track_view(r) for r in s]
 
-        two = htt_load(TWO)
+        two = htt_load(htt_fixture(TWO_NAME, dev=True))
         t_two = HttTracker(det, pose, thr, geom)
         tw = [t_two.frame(two, "two#%d" % i) for i in range(1, 9)]
         settled = tw[-3:]
@@ -957,7 +1029,7 @@ def main():
                                     "dedupeTracks": t_seq.counters["dedupeTracks"]}
         res["sequence"]["frames"] = [htt_track_view(r) for r in seq]
 
-        base = htt_load(EDGES)
+        base = htt_load(htt_fixture(EDGES_NAME))
         res["degrade"] = htt_degrade_run(det, pose, thr, geom, base)
         res["singleSeq"] = htt_single_seq_run(det, pose, thr, geom, single)
         res["nestedDup"] = htt_nested_dup_run(det, pose, thr, geom, single)
@@ -1008,6 +1080,7 @@ def main():
         res["errors"].append(type(exc).__name__ + ": " + str(exc)[:400])
         res["traceback"] = traceback.format_exc()[-1500:]
     try:
+        os.makedirs(os.path.dirname(REPORT), exist_ok=True)   # .dev/ 未入库，克隆后可能不存在
         with open(REPORT, "w", encoding="utf-8") as fh:
             json.dump(res, fh, ensure_ascii=False, indent=1)
     except OSError as exc:
