@@ -8,12 +8,17 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    bbox 外扩 TRACK_PAD(1.3)× 裁剪 → 现有 RTMPose fp16 引擎 → 21 点闸门（口径与 hand_detect_two 完全一致：
    detect_image.gate_metrics/gate_verdict + kpsScoreMean≥0.30）→ 过闸门就更新 track（kps + bbox =
    21 点包围盒外扩 1.10），**不跑检测器**。
-② Detect-on-Demand：只在三种情况跑检测器——(a) 一个近期有效（misses≤3）的 track 都没有；(b) 距上次
-   检测 ≥ DET_PERIOD(15) 帧；(c) 某 track 连续丢失 ≥ MISS_DETECT(3) 帧。检测候选先与已有 track 做
-   IoU(≥0.30) 关联：匹配上的只更新 bbox（不重复跑 pose）；未匹配的新框才送 pose 验证。连续丢失 ≥
-   MISS_KILL(5) 帧的 track 判定丢失、移出表（记进 diagnostics.pruned，不产生假手）。注：触发条件 (a)
-   原来是「近期有效 track 数 < 2」，单手场景下永远成立 → 检测器每帧都跑、track_frames=0（真机单手
-   报告 detect_frames=50 / track_frames=0），现已改为「无 track 才补捕」，第二只手交给 (b)(c)。
+② Detect-on-Demand（多档 + 冷却）：(a) 一个 track 都没有 → 立即触发；(b) 有效 track（misses<MISS_DETECT）
+   数 < 2 → 触发，但距上次检测 ≥ DET_COOLDOWN(5) 帧才试（最多每 5 帧补一次缺的那只手）；(c) 距上次检测
+   ≥ DET_PERIOD(15) 帧 → 定期触发；(d) 某 track 连续 miss 刚满 MISS_DETECT(3) 帧 → 立即补一次（只在
+   恰好第 3 帧触发，后续帧不再重复补）。检测候选先与已有 track 做 IoU(≥0.30) 关联：匹配上的只更新
+   bbox（不重复跑 pose）；未匹配的新框才送 pose 验证。连续丢失 ≥ MISS_KILL(6) 帧才把 track 移出表
+   （记进 diagnostics.pruned，不产生假手）；miss 期间沿用上一次成功的 bbox 继续 crop + pose（不是新
+   检测），任何一帧过闸门就清零 misses。两条历史反例一起覆盖：「有效 track < 2 且无冷却」→ 单手场景
+   每帧都跑检测器、track_frames=0；「无 track 才补捕」→ 只要还剩 1 个 track 就再也不检测，第二只手丢
+   一次即永久缺席（真机 frames_with_2hands 50/50 → 16/50）。
+   每帧还记 track_count(0/1/2) 与第二只手缺席原因（没跑检测/没检测到/候选没过闸门/同手重复框/槽位满/
+   pass 后被 prune），末行 JSON 给 frames_track_count 与 second_track_miss_reasons 两个聚合。
 ③ 候选验证：det_score ≥ SPAWN_SCORE_THR(0.05)（已有 2 个有效 track 时仍用 FULL_SCORE_THR 0.07）且过
    廉价几何预筛（面积占比 0.0008~max_area_ratio、宽高比 0.35~2.5、bbox 最长边 ≥ 画面短边的 8%）的候选
    才送 pose；按**面积降序**（真手更像大框，不是按分数）只验前 CAND_VERIFY_MAX(12) 个；全帧 pose 次数
@@ -26,10 +31,12 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    spawn_rejected_reason 计数暴露为什么没建起来。跟踪阶段（crop 自 track 的 pose）不做任何面积/宽高比
    过滤：track 已经过闸门验证，面积闸门只属于检测准入与候选验证。
 
-离线验收（py_run target=.venv-trt path=py/hand_track_two.py）：单手 fixture、双手旋转合成图、
-双手 30 帧抖动序列（frames_with_2hands ≥ 27、每帧 pose 中位 ≤ 3）、单手 30 帧抖动序列（恰好 1 手 ≥ 27
-帧、纯跟踪 ≥ 25 帧、任何一帧都不许 2 只手）、同手嵌套框用例（只接受 1 只）、退化序列（中途抽掉一只手
-10 帧，不许出假手）。末行单行 JSON，明细写 .dev/hand_track_two_report.json（强点归因另见
+离线验收（py_run target=.venv-trt path=py/hand_track_two.py）：单手 fixture、双手旋转合成图、双手 30 帧
+抖动序列（frames_with_2hands ≥ 27）、单手 30 帧抖动序列（任何一帧都不许 2 只手）、同手嵌套框用例（只
+接受 1 只）、退化序列（中途抽掉一只手 10 帧，不许出假手），以及 acceptance 段的 5 条硬验收：a 单手 30
+帧（1 只手、frames_with_2hands=0、每帧 pose 均值 ≤ 1.3）、b 双手 30 帧（≥ 27 帧两只手、pose 均值
+≤ 2.5）、c 第二只手第 10 帧才出现（15 帧内捕获、之后 ≥ 25/30 帧两只手）、d 一只手遮挡 5 帧（track 不被
+prune、遮挡结束 2 帧内恢复两只手）、e 单手 50 帧检测器触发 ≤ 15 次。末行单行 JSON，明细写 .dev/hand_track_two_report.json（强点归因另见
 .dev/single_seq_strong.json，由 py/diag_single_seq_strong.py 生成）。旧实现 py/hand_detect_two.py 原样
 保留做对照，本模块复用它的 Detector / Pose / crop_square / nms / clip_flags / _neutral_bg，闸门与手性
 实现零复制语义。
@@ -64,8 +71,14 @@ MAX_TRACKS = 2
 POSE_CAP_FRAME = 8              # 全帧 pose 总次数上限（含跟踪用掉的；防病态帧，不为截断真手）
 CAND_VERIFY_MAX = 12            # 面积降序只验前 12 个候选
 DET_PERIOD = 15                 # 距上次检测 ≥ 15 帧强制触发一次
-MISS_DETECT = 3                 # 某 track 连续丢失 ≥ 3 帧 → 触发检测器
-MISS_KILL = 5                   # 连续丢失 ≥ 5 帧 → 判定丢失、移出 track 表
+# 补缺那只手的冷却：有效 track < 2 时最多每 DET_COOLDOWN 帧试一次检测。没有冷却的话单手场景每帧都跑
+# 检测器（旧版 track_frames=0）；冷却太大会让第二只手出现后迟迟抓不到（验收要求 5 帧内捕获）。
+DET_COOLDOWN = 5
+MISS_DETECT = 3                 # 某 track 连续 miss 到第 3 帧 → 立即补一次检测
+# prune 阈值 3→6：pose 抖动时单帧不连续 miss 累计到 3 就被删，是第二只手「悄悄消失」的机理之一。
+# miss 期间一直用上一次成功的 bbox 做 crop + pose（不是新检测），过闸门即清零，所以放宽到 6 帧只是
+# 多试几次 pose，不会凭空造手。
+MISS_KILL = 6                   # 连续丢失 ≥ 6 帧才判定丢失、移出 track 表
 IOU_LINK = 0.30                 # 检测框与 track 关联阈值
 # —— 同手重复框抑制：两个嵌套/重叠框判为同一只手 ——
 IOU_DEDUPE = 0.30               # 两框 IoU ≥ 0.30 → 同一只手
@@ -92,7 +105,24 @@ REPORT = os.path.join(ROOT, ".dev", "hand_track_two_report.json")
 SEQ_FRAMES = 30
 SEQ_MIN_TWO = 27                # 30 帧里至少 27 帧凑齐两只手
 SINGLE_SEQ_MIN_ONE = 27         # 单手 30 帧里至少 27 帧恰好 1 只手（且任何一帧都不许出现 2 只）
-SINGLE_SEQ_MIN_TRACK = 25       # 单手 30 帧里至少 25 帧不触发检测器（纯跟踪）
+# acceptance(a~e) 的硬阈值：a 单手 30 帧每帧 pose 均值 ≤1.3；b 双手 30 帧 ≥27 帧两只手、均值 ≤2.5；
+# c 第二只手第 10 帧出现，须在第 15 帧前捕获、之后 ≥25/30 帧两只手；d 遮挡 5 帧不 prune、结束 2 帧内
+# 恢复；e 单手 50 帧触发检测器 ≤15 次。
+ACC_SINGLE_30 = 30
+ACC_SINGLE_POSE_MEAN = 1.3
+ACC_TWO_30 = 30
+ACC_TWO_MIN_TWO = 27
+ACC_TWO_POSE_MEAN = 2.5
+ACC_LATE_FRAMES = 40            # 前 9 帧只有一只手，第 10 帧起两只手
+ACC_LATE_APPEAR = 10            # 1-based：第二只手出现的帧号
+ACC_LATE_DEADLINE = 15          # 1-based：必须在此帧（含）之前凑齐两只手
+ACC_LATE_TAIL_MIN_TWO = 25      # 出现之后 ≥25/30 帧两只手
+ACC_OCC_AT = 14                 # 0-based：遮挡从第 15 帧（1-based）开始
+ACC_OCC_LEN = 5
+ACC_OCC_FRAMES = 30
+ACC_OCC_RECOVER = 2             # 遮挡结束 2 帧内恢复两只手
+ACC_SINGLE_50 = 50
+ACC_SINGLE_DETECT_MAX = 15
 JITTER = ((0, 0), (3, 1), (-2, 2), (1, -3), (-3, -1), (2, 3), (-1, 1), (0, -2), (3, -3), (-2, 0))
 
 
@@ -232,12 +262,40 @@ class HttTracker:
         self.last_detect = -(10 ** 6)
         self.counters = {"frames": 0, "trackFrames": 0, "detectFrames": 0, "posesTotal": 0,
                          "capHitFrames": 0, "capDroppedScores": [], "posesPerFrame": [],
-                         "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {},
-                         "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0}
+                         "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {}, "evictedStale": 0,
+                         "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0,
+                         "trackCount": {}, "secondMissReasons": {}}
 
     def _reject(self, why, bucket):
         """spawn 拒绝计数：why ∈ score/pregate/dedupe/pose_cap/full/gate/dedupe_post。"""
         bucket[why] = bucket.get(why, 0) + 1
+
+    def _miss_reason(self, dstats, pruned):
+        """本帧存活 track < 2 时，第二只手缺席的原因（一帧只归一个桶：按候选走到最远的一步归类）。
+
+        用途是让下一次真机复跑能一眼分辨「没检测到」「检测到但 pose 没过闸门」「pass 后被 prune」：
+        没跑检测器（冷却/定期未到）→ no_detect；检测器压根框不出第二只 → not_detected；候选被分数/
+        面积/宽高比挡掉、被判同手重复框、槽位满、pose 闸门没过、以及 track 已建立但本帧 pose 抖动后
+        被 prune，各归一类。
+        """
+        if pruned:
+            return "pruned_after_pass(过闸门后连续 miss 达 %d 帧被删)" % MISS_KILL
+        if dstats is None:
+            return "no_detect(本帧冷却/定期未到，未跑检测器)"
+        rej = dstats.get("spawnRejected") or {}
+        for stage, key in (("dedupe_post", "same_hand_duplicate(接受后判同手重复框)"),
+                           ("gate", "detected_but_pose_gate(检测到但 21 点闸门没过)"),
+                           ("full", "slot_full(槽位已满 %d 只)" % MAX_TRACKS),
+                           ("pose_cap", "pose_cap(全帧 pose 上限触顶)"),
+                           ("area_trunc", "area_trunc(面积降序被截断)"),
+                           ("dedupe", "same_hand_duplicate(接受前判同手重复框)"),
+                           ("pregate", "detected_but_pregate(候选被面积/宽高比预筛挡掉)"),
+                           ("score", "detected_but_low_score(候选分数低于准入)")):
+            if rej.get(stage):
+                return key
+        if dstats.get("linked"):
+            return "linked_only(候选全被关联到已有 track，没框出第二只)"
+        return "not_detected(检测器没框出第二只)"
 
     def _spawn(self, rec, cand_bbox, det_score):
         """新建 track：bbox 沿用刚验过的检测框（首帧 track pose 与验证时同一窗口），kps 取验证结果。
@@ -258,7 +316,7 @@ class HttTracker:
         """跑一次整帧检测：候选 → 分数/几何预筛 → 同手去重（接受前）→ IoU 关联 →
         面积降序验前 12 个 → 同手去重（接受后）→ 建 track。"""
         h, w = img.shape[:2]
-        valid = [t for t in self.tracks if t["hits"] > 0 and t["misses"] <= MISS_DETECT]
+        valid = [t for t in self.tracks if t["hits"] > 0 and t["misses"] < MISS_DETECT]
         thr = FULL_SCORE_THR if len(valid) >= MAX_TRACKS else SPAWN_SCORE_THR
         rej = {}
         local, meta = self.det.detect(img, "full")
@@ -317,13 +375,19 @@ class HttTracker:
             c["stage"] = "area_trunc"
             c["dropReason"] = "面积降序第 %d 名之后（只验前 %d 个）" % (CAND_VERIFY_MAX, CAND_VERIFY_MAX)
         accepted = []
+        evicted = []
         for c in fresh[:CAND_VERIFY_MAX]:
             if poses >= POSE_CAP_FRAME:
                 c["stage"], c["dropReason"] = "pose_cap", "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME
                 stats["capDropped"].append(round(float(c["score"]), 4))
                 self._reject("pose_cap", rej)
                 continue
-            if len(self.tracks) + len(accepted) >= MAX_TRACKS:
+            # 槽位：没有可让位的半死 track（连续 miss ≥ MISS_DETECT）才算真的满，此时不花 pose 直接丢；
+            # 有半死 track 时先验证候选，等它过了同手去重再决定让位（避免「同一只手的重复框」把正在
+            # 保活的那只顶掉——正是这个顺序让遮挡用例里的 track 提前被 prune）。
+            occupied = len([t for t in self.tracks if t["misses"] < MISS_KILL]) + len(accepted)
+            if occupied >= MAX_TRACKS and not [t for t in self.tracks
+                                               if MISS_DETECT <= t["misses"] < MISS_KILL]:
                 c["stage"], c["dropReason"] = "full", "track 已满 %d 只" % MAX_TRACKS
                 self._reject("full", rej)
                 continue
@@ -343,28 +407,48 @@ class HttTracker:
             else:
                 c["stage"], c["dropReason"] = "gate", rec["dropReason"]
                 self._reject("gate", rej)
-        # 接受后再去重一次：两次验证各自通过的两只「同一只手」只留面积大的那只
-        taken = [t["bbox"] for t in self.tracks if t["misses"] == 0]
+        # 接受后再去重一次：两次验证各自通过的两只「同一只手」只留面积大的那只。
+        # 判据要连 21 点包围盒一起看：同一只手会同时出「紧手框」和「手+手臂的大框」，两者 bbox IoU 只有
+        # 0.30 左右、包含度 0.35~0.67（bbox 判据挡不住），但 21 点包围盒 IoU 0.91~0.92、小框被大框包含
+        # 1.00（.dev/two_hand_keepalive_diag.json 单手 fixture 第 10/20 帧）。只看 bbox 会多出一只假手，
+        # 且假手只活 1 帧（下一帧才被 track 级去重摘掉）——单手场景 frames_with_2hands 因此从 0 变 2。
+        taken = [(t["bbox"], htt_kps_bbox(t["kps21"], w, h)) for t in self.tracks if t["misses"] == 0]
         for c, rec in sorted(accepted, key=lambda x: -hd2.box_area(x[0]["bbox"])):
+            kps_box = c["verified"]["kpsBbox"]
             why = None
-            for b in taken:
-                why = htt_conflict(c["bbox"], b)
+            for b, kb in taken:
+                why = (htt_conflict(c["bbox"], b) or htt_conflict(kps_box, kb)
+                       or htt_conflict(kb, kps_box))
                 if why:
                     break
             if why:
                 c["stage"] = "dedupe_post"
-                c["dropReason"] = ("接受后去重：同手重复框（%s），已有框 %s"
+                c["dropReason"] = ("接受后去重：同手重复框（21 点包围盒判据 %s），已有框 %s"
                                    % (why, [round(float(v), 1) for v in b]))
                 self._reject("dedupe_post", rej)
                 stats["dedupePost"] += 1
                 continue
+            occupied = len([t for t in self.tracks if t["misses"] < MISS_KILL])
+            if occupied >= MAX_TRACKS:
+                stale = [t for t in self.tracks if MISS_DETECT <= t["misses"] < MISS_KILL]
+                if not stale:
+                    c["stage"], c["dropReason"] = "full", "track 已满 %d 只" % MAX_TRACKS
+                    self._reject("full", rej)
+                    continue
+                worst = max(stale, key=lambda t: t["misses"])
+                evicted.append({"id": worst["id"], "misses": worst["misses"]})
+                worst["dropReason"] = ("槽位让给新框：本 track 已连续 miss %d 帧（阈值 %d）"
+                                      % (worst["misses"], MISS_KILL))
+                worst["misses"] = MISS_KILL
+                self.counters["evictedStale"] += 1
             c["stage"], c["dropReason"] = "accepted", None
-            taken.append(c["bbox"])
+            taken.append((c["bbox"], kps_box))
             c["trackId"] = self._spawn(rec, c["bbox"], round(float(c["score"]), 4))["id"]
             stats["spawned"] += 1
         for why, n in rej.items():
             self.counters["spawnRejected"][why] = self.counters["spawnRejected"].get(why, 0) + n
         stats["spawnRejected"] = rej
+        stats["evicted"] = evicted
         return stats, poses, diag
 
     def frame(self, img, tag="frame"):
@@ -424,19 +508,23 @@ class HttTracker:
                 continue
             kept_boxes.append(t["bbox"])
         self.counters["dedupeTracks"] += len(dup)
-        recent = [t for t in self.tracks if t["hits"] > 0 and t["misses"] <= MISS_DETECT]
-        lost = [t for t in self.tracks if t["misses"] >= MISS_DETECT]
+        # —— 检测触发：多档 + 冷却 ——
+        # ①无 track 立即 ②有效 track（misses<MISS_DETECT）< 2 且距上次检测 ≥ DET_COOLDOWN ③定期 ≥15
+        # ④某 track 连续 miss 刚满 MISS_DETECT（只在恰好第 3 帧触发一次，之后不再每帧补）
+        valid = [t for t in self.tracks if t["hits"] > 0 and t["misses"] < MISS_DETECT]
+        lost = [t for t in self.tracks if t["misses"] == MISS_DETECT]
+        gap = self.frame_idx - self.last_detect
         why = []
-        # 原来这里是 len(recent) < MAX_TRACKS → 单手场景永远「缺手」，检测器每帧都跑、track_frames=0
-        # （真机单手报告：detect_frames=50 / track_frames=0）。改为「一个近期有效的 track 都没有」才补捕，
-        # 第二只手靠 DET_PERIOD(15) 的定期检测与丢失检测接手，单手的稳态帧因此能纯跟踪。
-        if not recent:
-            why.append("缺手(无近期有效 track)")
-        if self.frame_idx - self.last_detect >= DET_PERIOD:
-            why.append("定期(距上次检测 %d 帧)" % (self.frame_idx - self.last_detect))
+        if not self.tracks:
+            why.append("无track(立即补捕)")
+        if len(valid) < MAX_TRACKS and gap >= DET_COOLDOWN:
+            why.append("有效track %d<%d(距上次检测 %d 帧≥冷却 %d)"
+                       % (len(valid), MAX_TRACKS, gap, DET_COOLDOWN))
+        if gap >= DET_PERIOD:
+            why.append("定期(距上次检测 %d 帧)" % gap)
         if lost:
             why.append("丢失(track %s 连续丢 %d 帧)"
-                       % (",".join("#%d" % t["id"] for t in lost), max(t["misses"] for t in lost)))
+                       % (",".join("#%d" % t["id"] for t in lost), MISS_DETECT))
         detect_ran = bool(why)
         windows, dstats = [], None
         if detect_ran:
@@ -457,6 +545,17 @@ class HttTracker:
         pruned = [t for t in self.tracks if t["misses"] >= MISS_KILL]
         self.tracks = [t for t in self.tracks if t["misses"] < MISS_KILL]
         fresh = [t for t in self.tracks if t["hits"] > 0 and t["misses"] == 0]
+        # 每帧的 track 盘存（0/1/2）与「第二只手为什么不在」的原因桶：真机复跑时能一眼分辨
+        # 「没检测到」「检测到但 pose 没过闸门」「pass 后被 prune」，不用再靠猜。
+        track_count = len(self.tracks)
+        valid_after = len([t for t in self.tracks if t["hits"] > 0 and t["misses"] < MISS_DETECT])
+        second_reason = None
+        if track_count < MAX_TRACKS:
+            second_reason = self._miss_reason(dstats, pruned)
+            self.counters["secondMissReasons"][second_reason] = (
+                self.counters["secondMissReasons"].get(second_reason, 0) + 1)
+        key_count = str(track_count)
+        self.counters["trackCount"][key_count] = self.counters["trackCount"].get(key_count, 0) + 1
         if not detect_ran:
             mode = "track_only"
         else:
@@ -478,6 +577,8 @@ class HttTracker:
                           for h in hands_full],
                 "windowsPasses": ["full"] if detect_ran else [], "windows_used": used,
                 "hitMode": mode, "detectRan": detect_ran, "detectWhy": why,
+                "trackCount": track_count, "validTrackCount": valid_after,
+                "secondTrackMissReason": second_reason,
                 "stopReason": "tracks%d" % len(fresh), "nCandGeThr": None, "nVerified":
                     (dstats["verified"] if dstats else 0),
                 "det_ms": round(det_ms, 3), "pose_ms": round(pose_ms, 3), "posesUsed": poses,
@@ -540,6 +641,7 @@ def htt_track_view(rec):
                         t.get("kpsStrong"), (t.get("dropReason") or "")[:70]]
                        for t in rec["diagnostics"]["tracks"]],
             "alive": rec["diagnostics"]["alive"], "pruned": rec["diagnostics"]["pruned"],
+            "trackCount": rec.get("trackCount"), "secondMiss": rec.get("secondTrackMissReason"),
             "total_ms": rec["total_ms"]}
 
 
@@ -619,6 +721,110 @@ def htt_single_seq_run(det, pose, thr, geom, base):
     return out
 
 
+def htt_acc_run(det, pose, thr, geom, seq, tag):
+    """跑一条离线帧序列，返回逐帧 rec 与聚合（track_count 直方图 + 第二只手缺席原因桶）。"""
+    tracker = HttTracker(det, pose, thr, geom)
+    tracker.frame(seq[0], tag + "Warmup")                   # 会话首次前向不计入用例
+    recs = [tracker.frame(htt_seq_frame(img, i), "%s#%d" % (tag, i + 1))
+            for i, img in enumerate(seq)]
+    counts = tracker.counters["trackCount"]
+    return {"recs": recs, "tracker": tracker, "handCounts": [r["handCount"] for r in recs],
+            "trackCounts": [r["trackCount"] for r in recs],
+            "detectIdx": [i + 1 for i, r in enumerate(recs) if r["detectRan"]],
+            "poses": [r["posesUsed"] for r in recs],
+            "posesMean": round(sum(r["posesUsed"] for r in recs) / float(len(recs)), 3),
+            "framesWith2": sum(1 for r in recs if r["handCount"] == 2),
+            "framesTrackCount": {k: counts[k] for k in sorted(counts)},
+            "secondMissReasons": dict(sorted(tracker.counters["secondMissReasons"].items())),
+            "pruned": [dict(p, seqIdx=i + 1) for i, r in enumerate(recs)
+                       for p in r["diagnostics"]["pruned"]]}
+
+
+def htt_acceptance(det, pose, thr, geom):
+    """离线验收 a~e（阈值见文件头 ④ 段）。
+
+    a 单手 30 帧：1 只手、frames_with_2hands=0、每帧 pose 均值 ≤1.3；
+    b 双手 30 帧抖动：frames_with_2hands ≥27、每帧 pose 均值 ≤2.5；
+    c 第二只手第 10 帧才出现（前 9 帧去掉右手）：第 15 帧前凑齐两只手、之后 ≥25/30 帧两只手；
+    d 右手遮挡 5 帧：该 track 不被 prune、遮挡结束 2 帧内恢复两只手；
+    e 单手 50 帧：触发检测器 ≤15 次。
+    """
+    single, two, edges = htt_load(SINGLE), htt_load(TWO), htt_load(EDGES)
+    w = edges.shape[1]
+    blank = htt_blank_hand(edges, "right")
+    a = htt_acc_run(det, pose, thr, geom, [single] * ACC_SINGLE_30, "accSingle30")
+    b = htt_acc_run(det, pose, thr, geom, [two] * ACC_TWO_30, "accTwo30")
+    late = htt_acc_run(det, pose, thr, geom,
+                       [blank if i + 1 < ACC_LATE_APPEAR else edges for i in range(ACC_LATE_FRAMES)],
+                       "accLate")
+    occ = htt_acc_run(det, pose, thr, geom,
+                      [blank if ACC_OCC_AT <= i < ACC_OCC_AT + ACC_OCC_LEN else edges
+                       for i in range(ACC_OCC_FRAMES)], "accOcclusion")
+    e = htt_acc_run(det, pose, thr, geom, [single] * ACC_SINGLE_50, "accSingle50")
+
+    cap = next((i + 1 for i, n in enumerate(late["handCounts"]) if n == 2), None)
+    tail = late["handCounts"][ACC_LATE_APPEAR - 1:]
+    tail_two = sum(1 for n in tail if n == 2)
+    before = occ["recs"][ACC_OCC_AT - 1]["diagnostics"]["alive"]
+    right_ids = [t["id"] for t in before if t["cx"] > 0.6 * w]
+    after_i = ACC_OCC_AT + ACC_OCC_LEN
+    alive_after = [t["id"] for t in occ["recs"][after_i]["diagnostics"]["alive"]]
+    survivor = bool(right_ids) and all(i in alive_after for i in right_ids)
+    pruned_right = [p for p in occ["pruned"] if p["id"] in right_ids]
+    recover = next((i + 1 for i, n in enumerate(occ["handCounts"][after_i:]) if n == 2), None)
+    cases = {
+        "single30": {"frames": ACC_SINGLE_30, "framesWith2hands": a["framesWith2"],
+                     "handCounts": a["handCounts"], "posesPerFrameMean": a["posesMean"],
+                     "posesPerFrameMedian": htt_median(a["poses"]),
+                     "detectFrames": len(a["detectIdx"]), "framesTrackCount": a["framesTrackCount"],
+                     "secondMissReasons": a["secondMissReasons"], "pruned": a["pruned"]},
+        "two30": {"frames": ACC_TWO_30, "framesWith2hands": b["framesWith2"],
+                  "handCounts": b["handCounts"], "posesPerFrameMean": b["posesMean"],
+                  "posesPerFrameMedian": htt_median(b["poses"]),
+                  "detectFrames": len(b["detectIdx"]), "framesTrackCount": b["framesTrackCount"],
+                  "secondMissReasons": b["secondMissReasons"], "pruned": b["pruned"]},
+        "lateSecondHand": {"frames": ACC_LATE_FRAMES, "appearAt": ACC_LATE_APPEAR,
+                           "captureAt": cap, "deadline": ACC_LATE_DEADLINE,
+                           "handCounts": late["handCounts"], "tailFrames": len(tail),
+                           "tailTwoHands": tail_two, "tailMinTwo": ACC_LATE_TAIL_MIN_TWO,
+                           "detectFrames": len(late["detectIdx"]),
+                           "framesTrackCount": late["framesTrackCount"],
+                           "secondMissReasons": late["secondMissReasons"],
+                           "pruned": late["pruned"]},
+        "occlusion5f": {"frames": ACC_OCC_FRAMES, "occludeAt": ACC_OCC_AT + 1,
+                        "occludeLen": ACC_OCC_LEN, "rightTrackIds": right_ids,
+                        "rightSurvived": survivor, "prunedRight": pruned_right,
+                        "handCounts": occ["handCounts"], "recoverFrames": recover,
+                        "recoverLimit": ACC_OCC_RECOVER, "pruned": occ["pruned"],
+                        "framesTrackCount": occ["framesTrackCount"],
+                        "secondMissReasons": occ["secondMissReasons"]},
+        "single50Detect": {"frames": ACC_SINGLE_50, "detectFrames": len(e["detectIdx"]),
+                           "detectMax": ACC_SINGLE_DETECT_MAX, "detectIdx": e["detectIdx"],
+                           "framesWith2hands": e["framesWith2"],
+                           "posesPerFrameMean": e["posesMean"],
+                           "framesTrackCount": e["framesTrackCount"],
+                           "secondMissReasons": e["secondMissReasons"]},
+    }
+    cases["single30"]["ok"] = (a["framesWith2"] == 0 and all(n == 1 for n in a["handCounts"])
+                               and a["posesMean"] <= ACC_SINGLE_POSE_MEAN)
+    cases["two30"]["ok"] = (b["framesWith2"] >= ACC_TWO_MIN_TWO
+                            and b["posesMean"] <= ACC_TWO_POSE_MEAN)
+    cases["lateSecondHand"]["ok"] = (cap is not None and cap <= ACC_LATE_DEADLINE
+                                     and tail_two >= ACC_LATE_TAIL_MIN_TWO)
+    cases["occlusion5f"]["ok"] = (survivor and not pruned_right and recover is not None
+                                 and recover <= ACC_OCC_RECOVER)
+    cases["single50Detect"]["ok"] = len(e["detectIdx"]) <= ACC_SINGLE_DETECT_MAX
+    agg_tc, agg_miss = {}, {}
+    for run in (a, b, late, occ, e):
+        for key, val in run["framesTrackCount"].items():
+            agg_tc[key] = agg_tc.get(key, 0) + val
+        for key, val in run["secondMissReasons"].items():
+            agg_miss[key] = agg_miss.get(key, 0) + val
+    return {"cases": cases, "framesTrackCount": {k: agg_tc[k] for k in sorted(agg_tc)},
+            "secondMissReasons": dict(sorted(agg_miss.items(), key=lambda kv: -kv[1])),
+            "ok": all(bool(c["ok"]) for c in cases.values())}
+
+
 def htt_nested_dup_run(real_det, pose, thr, geom, base):
     """用例 c：同一只手产生两个嵌套框 → 最终只接受 1 只（接受前抑制 + 接受后去重都验）。
 
@@ -681,6 +887,8 @@ def htt_camera_smoke(recs):
             "posesPerFrameMedian": htt_median([f["poses"] for f in frames]),
             "hitModeCounts": cthc.cthc_count(f["hit_mode"] for f in frames),
             "dropReasons": cthc.cthc_drop_reasons(frames),
+            "framesTrackCount": cthc.cthc_track_counts(frames),
+            "secondMissReasons": cthc.cthc_second_miss_reasons(frames),
             "bestKey": list(cthc.cthc_key(frames[-1])) if frames else None}
 
 
@@ -689,6 +897,7 @@ def main():
     res = {"ok": False, "errors": [], "checks": {}, "design": {
         "trackPad": TRACK_PAD, "bboxGrow": BBOX_GROW, "maxTracks": MAX_TRACKS,
         "poseCapFrame": POSE_CAP_FRAME, "candVerifyMax": CAND_VERIFY_MAX, "detPeriod": DET_PERIOD,
+        "detCooldown": DET_COOLDOWN,
         "missDetect": MISS_DETECT, "missKill": MISS_KILL, "iouLink": IOU_LINK,
         "dedupe": {"iou": IOU_DEDUPE, "containment": CONTAIN_DEDUPE},
         "pregate": {"areaMin": PREGATE_MIN_AREA, "aspectRange": list(ASPECT_RANGE),
@@ -752,6 +961,10 @@ def main():
         res["degrade"] = htt_degrade_run(det, pose, thr, geom, base)
         res["singleSeq"] = htt_single_seq_run(det, pose, thr, geom, single)
         res["nestedDup"] = htt_nested_dup_run(det, pose, thr, geom, single)
+        res["acceptance"] = htt_acceptance(det, pose, thr, geom)
+        acc = res["acceptance"]["cases"]
+        res["frames_track_count"] = res["acceptance"]["framesTrackCount"]
+        res["second_track_miss_reasons"] = res["acceptance"]["secondMissReasons"]
         caps = t_seq.counters["capDroppedScores"] + t_two.counters["capDroppedScores"]
         cap_frames = (t_seq.counters["capHitFrames"] + t_two.counters["capHitFrames"]
                       + t_single.counters["capHitFrames"])
@@ -772,9 +985,13 @@ def main():
             "degrade_trackLost": bool(res["degrade"]["prunedIds"]),
             "degrade_recaptured": res["degrade"]["recaptureFrames"] > 0,
             "singleSeq_oneHand_track": (res["singleSeq"]["framesWith1"] >= SINGLE_SEQ_MIN_ONE
-                                        and res["singleSeq"]["trackFrames"] >= SINGLE_SEQ_MIN_TRACK
                                         and res["singleSeq"]["noTwoHands"]),
             "singleSeq_kps21": res["singleSeq"]["kps21Present"],
+            "acc_single30": acc["single30"]["ok"],
+            "acc_two30": acc["two30"]["ok"],
+            "acc_late_second_hand": acc["lateSecondHand"]["ok"],
+            "acc_occlusion_no_prune": acc["occlusion5f"]["ok"],
+            "acc_single50_detectFrames": acc["single50Detect"]["ok"],
             "nestedDup_onlyOneHand": (res["nestedDup"]["onlyOne"]
                                       and res["nestedDup"]["spawn"]["ok"] == 1
                                       and len(res["nestedDup"]["unitReportedBoxes"]["kept"]) == 1
@@ -811,6 +1028,10 @@ def main():
            "nestedDup": {k: (res.get("nestedDup") or {}).get(k) for k in
                          ("stubBoxes", "handCounts", "onlyOne", "spawn", "unitReportedBoxes",
                           "unitIouPair", "unitTwoRealHands")},
+           "acceptance": {k: {kk: vv for kk, vv in v.items() if kk != "pruned"}
+                          for k, v in (res.get("acceptance") or {}).get("cases", {}).items()},
+           "frames_track_count": res.get("frames_track_count"),
+           "second_track_miss_reasons": res.get("second_track_miss_reasons"),
            "poseCap": res.get("poseCap"), "cameraSmoke": res.get("cameraSmoke"),
            "report": os.path.relpath(REPORT, ROOT).replace("\\", "/")}
     out["single"]["frames"] = [(f["i"], f["handCount"], f["kpsStrong"]) for f in res["single"]["frames"]]
