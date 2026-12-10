@@ -1,14 +1,12 @@
 """给用户手动跑的双手摄像头验证：开 index 0 → 3 秒倒计时 → 采 ~5 秒（≤60 帧）→ 带标注预览窗口。
 
 两种模式（CTHC_MODE_ENV 环境变量选，默认 track）：
-  track（默认）= py/hand_track_two.py 的 Track-by-Pose 主路径：每个 track 逐帧做「速度 EMA 位置预测 +
-                  按 miss 自适应放大的裁剪」→ pose 更新；检测器五档触发（无 track 立即 / 有效 track<2 且
-                  冷却 5 帧 / 定期 ≥15 帧 / 某 track 连续 miss 刚到 3 帧 / 任 track miss≥1 提前补检），
-                  五档共用「最多每 2 帧跑一次检测」的硬上限；prune 阈值 6 帧、miss 期间沿用上一次成功的
-                  bbox 继续 pose；检测准入面积下限 0.0008、spawn 分数阈值 0.05（已有 2 个有效 track 时仍用
-                  0.07），候选按面积降序取前 12 个验证、全帧 pose 上限 8；同手重复框分两档：候选进入阶段
-                  用 bbox IoU ≥ 0.50 或包含 ≥ 0.90，两个已有有效 track 之间只在本帧都有有效 21 点时按 21 点
-                  IoU ≥ 0.60 判同手（快速移动时两只手短暂重叠不再被合并）；跟踪阶段不做任何面积/宽高比过滤。
+  track（默认）= py/hand_track_two.py 的 Track-by-Pose 主路径：每个 track 逐帧 pose 更新，检测器四档触发
+                  （无 track 立即 / 有效 track<2 且冷却 5 帧 / 定期 ≥15 帧 / 某 track 连续 miss 刚到 3
+                  帧），prune 阈值 6 帧、miss 期间沿用上一次成功的 bbox 继续 pose；检测准入面积下限
+                  0.0008、spawn 分数阈值 0.05（已有 2 个有效 track 时仍用 0.07），候选按面积降序取前 12
+                  个验证、全帧 pose 上限 8；接受前后各做一次同手重复框抑制（IoU ≥ 0.30 或小框被大框
+                  包含 ≥ 0.80 时只留面积大的），跟踪阶段不做任何面积/宽高比过滤。
   detect      = 旧实现 py/hand_detect_two.py run(windows=True)：整帧 → 左右半幅兜底，单窗口按分数 top-2
                 pose，留作对照。
 21 点闸门两者完全一致（detect_image.gate_verdict + kpsScoreMean ≥ 0.30，分数/链长/指尖展开判据未改）；
@@ -19,8 +17,7 @@ det_ms 只含检测、pose_ms 只含 pose，两者与 total_ms 都报中位数�
 track 模式还逐帧记 track_count(0/1/2)，末行 JSON 给 frames_track_count（按 track 数分桶的帧数）与
 second_track_miss_reasons（存活 track <2 的帧按原因聚合：没跑检测器 / 检测器没框出第二只 / 检测到但
 21 点闸门没过 / 同手重复框 / 槽位满 / pass 后被 prune），用于分辨第二只手到底是「没检测到」「检测到
-但 pose 没过」还是「pass 后被 prune」；`detected_but_pose_gate` 那一档的候选框（含 cropRect 与 21 点
-均值/最小值）另见逐帧 diagnostics.poseGateCands —— 手跑出裁剪框时它就是「分数接近 0」的直接证据。
+但 pose 没过」还是「pass 后被 prune」。
 逐帧窗口/候选/track 命中与丢弃原因写 .dev/two_hand_camera_report.json，末行 JSON 给汇总。
 最佳帧（优先「2 手 + 两只 21 点全强点」）标注后落 _shots/two_hand_camera.png；末行打印单行 JSON。
 
@@ -244,18 +241,15 @@ def cthc_notes(mode, backend):
                 htt.SPAWN_SCORE_THR, htt.MAX_TRACKS, htt.FULL_SCORE_THR, hd2.DET_SCORE_THR,
                 htt.PREGATE_MIN_AREA, hd2.GATE_KPS_MEAN)]
     if mode == "track":
-        notes.append("每帧 hand_track_two.HttTracker.frame()：%d 个 track 各做一次 pose（裁剪框 = bbox_last "
-                     "+ 速度 EMA×%.1f 的预测位置，外扩 min(%.1f + %.1f×miss, %.1f) 自适应放大 → 21 点闸门，"
-                     "过闸即更新，不跑检测器）；检测器五档触发：无 track 立即 / 有效 track<2 且冷却 ≥%d 帧 / "
-                     "定期 ≥%d 帧 / 某 track 连续 miss 刚到 %d 帧 / 任 track miss≥1 提前补检，五档共用"
-                     "「最多每 %d 帧一次」硬上限；prune 阈值 %d 帧，miss 期间沿用上次成功的 bbox 继续 pose；"
-                     "候选面积降序前 %d + 全帧 pose 上限 %d；同手重复框两档：候选 bbox IoU>=%.2f 或包含"
-                     ">=%.2f，两个有效 track 之间只在本帧都有有效 21 点时按 21 点 IoU>=%.2f 判同手；"
+        notes.append("每帧 hand_track_two.HttTracker.frame()：%d 个 track 各做一次 pose（bbox 外扩 "
+                     "%.1f 裁剪 → 21 点闸门，过闸即更新，不跑检测器）；检测器四档触发：无 track 立即 /"
+                     "有效 track<2 且冷却 ≥%d 帧 / 定期 ≥%d 帧 / 某 track 连续 miss 刚到 %d 帧；prune "
+                     "阈值 %d 帧，miss 期间沿用上次成功的 bbox 继续 pose；候选面积降序前 %d + "
+                     "全帧 pose 上限 %d；同手重复框抑制 IoU>=%.2f 或包含>=%.2f 只留面积大的；"
                      "det_ms 只含检测、pose_ms 只含 pose，均报中位数"
-                     % (htt.MAX_TRACKS, htt.VEL_LEAD, htt.TRACK_PAD, htt.CROP_PAD_GAIN, htt.CROP_PAD_MAX,
-                        htt.DET_COOLDOWN, htt.DET_PERIOD, htt.MISS_DETECT, htt.DET_MIN_GAP,
-                        htt.MISS_KILL, htt.CAND_VERIFY_MAX, htt.POSE_CAP_FRAME,
-                        htt.IOU_DEDUPE, htt.CONTAIN_DEDUPE, htt.KPS_IOU_DEDUPE))
+                     % (htt.MAX_TRACKS, htt.TRACK_PAD, htt.DET_COOLDOWN, htt.DET_PERIOD,
+                        htt.MISS_DETECT, htt.MISS_KILL, htt.CAND_VERIFY_MAX, htt.POSE_CAP_FRAME,
+                        htt.IOU_DEDUPE, htt.CONTAIN_DEDUPE))
     else:
         notes.append("每帧 hand_detect_two.run(windows=True)：窗口顺序 ①full 整帧 → ②left_half → "
                      "③right_half（半幅兜底）→ 凑满 2 只通过闸门的手立即停；"
