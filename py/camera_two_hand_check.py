@@ -136,8 +136,10 @@ def cthc_engine(mode, det, pose, thr, geom):
     """按模式给出逐帧函数：track 走有状态跟踪器（同一实例跨帧记住 track），detect 走旧窗口方案。
 
     track 模式带 reset()：warmup 帧会把首帧喂进有状态 tracker，陈旧 track 会被带进正式采集（倒计时
-    结束后那个 track 仍是热身的），所以 warmup 之后重建一个干净的 tracker——会话已建好，重建只是把
-    track 表与计数器归零。
+    结束后那个 track 仍是热身的），所以 warmup 之后清场。清场走 **HttTracker.reset() 原地复位**（只清
+    track 表与计数器，复用已热身的 batch_pose）：旧版直接新建 HttTracker，批量子会话分支会重新反序列化
+    一份动态引擎并再分配一份显存，热身的那份被丢掉且没 close()。
+    只在 tracker 不提供 reset()（非本模块 tracker）时才回退到重建，且重建前显式 close() 旧的 batch_pose。
     """
     if mode == "track":
         box = {"tracker": htt.HttTracker(det, pose, thr, geom)}
@@ -146,11 +148,31 @@ def cthc_engine(mode, det, pose, thr, geom):
             return box["tracker"].frame(img, tag)
 
         def reset():
+            cur = box["tracker"]
+            reuse = getattr(cur, "reset", None)
+            if callable(reuse):
+                return reuse()
+            old = getattr(cur, "batch_pose", None)         # 兜底：确需重建时先显式释放旧的批量子会话
+            if old is not None:
+                closer = getattr(old, "close", None)
+                if callable(closer):
+                    closer()
+                else:
+                    sess = getattr(old, "sess", None)
+                    if callable(getattr(sess, "close", None)):
+                        sess.close()
             box["tracker"] = htt.HttTracker(det, pose, thr, geom)
+            return {"batchPoseReused": False, "rebuilt": True}
 
-        return {"mode": mode, "frame": frame, "reset": reset}
+        def close():
+            closer = getattr(box["tracker"], "close", None)
+            if callable(closer):
+                closer()
+
+        return {"mode": mode, "frame": frame, "reset": reset, "close": close}
     return {"mode": mode, "frame": lambda img, tag: hd2.run(det, pose, img, tag, thr, geom),
-            "reset": lambda: None}
+            "reset": lambda: None, "close": lambda: None}
+
 
 
 def cthc_frame_record(rec, idx):
@@ -373,7 +395,7 @@ def cthc_run(res, mode=None):
         engine["frame"](cv2.cvtColor(f0, cv2.COLOR_BGR2RGB), "warmup")   # 会话首次前向不计时
         if mode == "track":
             engine["reset"]()                     # 热身帧的 track 不许带进正式采集
-            res["notes"].append("warmup 后重建 HttTracker：热身帧的 track 与计数器已清零")
+            res["notes"].append("warmup 后原地复位 HttTracker：track 与计数器清零，批量子会话复用（不重新分配显存）")
 
         print("请把两只手举到画面里（%d 秒倒计时）" % CTHC_COUNTDOWN_S, flush=True)
         t_end = time.perf_counter() + CTHC_COUNTDOWN_S

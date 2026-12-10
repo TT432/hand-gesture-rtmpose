@@ -356,22 +356,47 @@ def _flag_members(trt):
     return out
 
 
-def _try_flag(trt, config, notes, members):
-    """路线 a：BuilderFlag 里若有精度位就直接 set_flag；返回生效的 API 名或 None。"""
-    tried = []
-    for name in ("FP16", "HALF", "FP16_ALLOWED", "ALLOW_FP16", "PREFER_FP16", "FP16_FAST",
-                 "ALLOW_PRECISION_REDUCTION", "FP32"):
-        if name not in members:
-            tried.append("BuilderFlag.%s 不存在" % name)
-            continue
-        try:
-            config.set_flag(getattr(trt.BuilderFlag, name))
-            notes.append("fp16: config.set_flag(BuilderFlag.%s) ok" % name)
-            return "config.set_flag(BuilderFlag.%s)" % name, tried
-        except Exception as exc:                          # noqa: BLE001
-            tried.append("config.set_flag(BuilderFlag.%s) → %s: %s"
-                         % (name, type(exc).__name__, str(exc)[:160]))
-    return None, tried
+# 精度候选只列**真的表示 fp16 的**枚举名。**不含 "FP32"**：旧版把它放在候选列表末尾，在没有 FP16 只有
+# FP32 的 TRT 版本上 set_flag(BuilderFlag.FP32) 不报错地成功（它本来就是默认精度），于是被当成「fp16 开关
+# 已打开」，静默产出 fp32 engine 却报 fp16 成功。枚举里没有精度位时只能走 strongly-typed 那条腿。
+_FLAG_CANDIDATES = ("FP16", "HALF", "FP16_ALLOWED", "ALLOW_FP16", "PREFER_FP16", "FP16_FAST",
+                    "ALLOW_PRECISION_REDUCTION")
+
+
+def _flag_pick(members):
+    """纯枚举探测（**不碰任何 config**）：BuilderFlag 里第一个存在的 fp16 精度位名，没有则 None。
+
+    只回答「哪条腿可用」，不许在这里 set_flag——探测用的临时 config 与真正建网的 config 不是同一个对象，
+    旧版就是在这个临时 config 上设了 flag、真正建网用的 config 从未被设过（TRT 10 静默出 fp32）。
+    真正的 set_flag 由 _flag_bind 作用到真 config 上。
+    """
+    for name in _FLAG_CANDIDATES:
+        if name in members:
+            return name
+    return None
+
+
+def _flag_bind(trt, config, name, notes):
+    """把精度 flag 作用到**真正用于建网的 config** 上，并（可用时）用 get_flag 断言它真生效。
+
+    返回生效的 API 名；无法生效时抛 RuntimeError（明确写清枚举成员与原因），不再把「探测可用」当「已生效」。
+    """
+    if not name:
+        raise RuntimeError("fp16 精度 flag 不可用：BuilderFlag 里没有 fp16 精度位（候选 %s 均不存在）；"
+                           "既没有 set_flag 可达的精度位，也没有可用的 strongly-typed 兜底"
+                           % (list(_FLAG_CANDIDATES),))
+    flag = getattr(trt.BuilderFlag, name)
+    config.set_flag(flag)
+    getter = getattr(config, "get_flag", None)
+    if callable(getter):
+        if not bool(getter(flag)):
+            raise RuntimeError("config.set_flag(BuilderFlag.%s) 调用成功但 get_flag 读回 False："
+                               "该精度位在这个 TRT 版本上是空操作，拒绝按 fp16 继续建网" % name)
+        notes.append("fp16: config.set_flag(BuilderFlag.%s) 生效（get_flag=True）" % name)
+    else:
+        notes.append("fp16: config.set_flag(BuilderFlag.%s) ok（该版本无 config.get_flag，无法读回校验）"
+                     % name)
+    return "config.set_flag(BuilderFlag.%s)" % name
 
 
 def _engine_evidence(path, trt, notes):
@@ -444,12 +469,17 @@ def build_one(trt, logger, builder, precision, notes):
         rec["stage"] = "route_probe"
         rec["where"] = _src()
         flag_api = None
+        flag_name = None
         if precision == "fp16":
-            # 先看路线 a 是否可行（只看枚举，不建网）；判据是 BuilderFlag 真实成员表
-            probe_cfg = builder.create_builder_config()
-            flag_api, flag_tried = _try_flag(trt, probe_cfg, notes, members)
-            rec["precisionTried"] = flag_tried
-        strongly = precision == "fp16" and flag_api is None
+            # 路线 a 是否可行：**只看 BuilderFlag 枚举**（_flag_pick 不碰 config，也不 set_flag）。
+            # 真正的 set_flag 留到真 config 建好之后（见下面 set_flag_FP16 段），这样不会出现
+            # 「临时 config 设成功、建网用的 config 从没设过」的静默 fp32。
+            flag_name = _flag_pick(members)
+            rec["precisionTried"] = ["BuilderFlag.%s %s" % (n, "存在" if n in members else "不存在")
+                                     for n in _FLAG_CANDIDATES]
+            notes.append("fp16: BuilderFlag 精度位候选=%s → %s"
+                         % (list(_FLAG_CANDIDATES), flag_name or "无（走 strongly-typed）"))
+        strongly = precision == "fp16" and flag_name is None
 
         onnx_path = ONNX
         if strongly:
@@ -500,15 +530,18 @@ def build_one(trt, logger, builder, precision, notes):
         if precision != "fp32":
             rec["stage"] = "set_flag_FP16"
             rec["where"] = _src()
-            if flag_api:
+            if flag_name:
+                # 关键：作用在**真正用于 build_serialized_network 的 config** 上，并读回断言生效
+                flag_api = _flag_bind(trt, config, flag_name, notes)
                 rec["precisionApi"] = flag_api
+                rec["flagAppliedToRealConfig"] = True
                 notes.append("fp16: 生效 API = " + flag_api)
             elif strongly:
                 rec["precisionApi"] = None
                 notes.append("fp16: 无精度 flag，精度由 np.float16 权重/张量类型 + STRONGLY_TYPED 表达")
             else:
-                raise RuntimeError("fp16 精度开关不可用；BuilderFlag 成员=%s；按序尝试: %s"
-                                   % (sorted(members), " | ".join(rec.get("precisionTried") or [])))
+                raise RuntimeError("fp16 精度开关不可用；BuilderFlag 成员=%s；候选=%s"
+                                   % (sorted(members), list(_FLAG_CANDIDATES)))
 
         rec["stage"] = "build_serialized_network"
         rec["where"] = _src()

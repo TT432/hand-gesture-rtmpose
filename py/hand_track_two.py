@@ -128,9 +128,13 @@ import hand_detect_two as hd2                            # noqa: E402
 from trt_backend import TRTSession, trt_register_dll         # noqa: E402
 
 # —— 8 维恒速卡尔曼滤波（方案 A，ByteTrack 口径；纯 numpy，无新依赖）——
-# 状态 [cx, cy, area, height, vcx, vcy, varea, vheight]；measurement = pose 成功后的 bbox。
+# 状态 [cx, cy, aspect, height, vcx, vcy, vaspect, vheight]；measurement = pose 成功后的 bbox。
+# 第 3 维严格照 ByteTrack 的 **a = 宽高比 w/h**（量级 0.4~2.5），**不是像素面积**：整条 KF 的 a 项噪声
+# 是按 aspect 量级设的（initiate/predict 1e-2、观测噪声 1e-1、速度项 1e-5），若塞进 bw*bh（1e4~1e5），
+# 面积状态几乎不动（R/Q 比观测小 4~6 个数量级），而 htt_kf_bbox 又用 bw = a / h 反算，手靠近镜头变大时
+# 预测框会被压扁成竖条（他人复现：真实 200×400 → 还原 72.8×407.7）。
 # 取值依据 ByteTrack yolox/tracker/kalman_filter.py：_std_weight_position = 1/20、_std_weight_velocity
-# = 1/160；面积项（源码里的 a）initiate/predict 1e-2、观测噪声 project 1e-1、速度项 1e-5；
+# = 1/160；aspect 项（源码里的 a）initiate/predict 1e-2、观测噪声 project 1e-1、速度项 1e-5；
 # F = 单位阵 + 位置↔速度的 dt=1 耦合，H = [I4 0]；Q/R/P 全部由这些 std 套同一套公式得到（见 htt_kf_*）。
 KF_STD_WEIGHT_POSITION = 1.0 / 20      # 位置 std = (1/20) × height
 KF_STD_WEIGHT_VELOCITY = 1.0 / 160     # 速度 std = (1/160) × height
@@ -364,21 +368,21 @@ KF_F, KF_H = htt_kf_matrices()
 
 
 def htt_kf_measure(bbox):
-    """像素 bbox → KF 观测 [cx, cy, area, height]（ByteTrack bbox_to_z 的 x, y, a, h 口径）。"""
+    """像素 bbox → KF 观测 [cx, cy, aspect, height]（ByteTrack bbox_to_z 的 x, y, a, h 口径，a = w/h）。"""
     bw = max(1e-3, float(bbox[2]) - float(bbox[0]))
     bh = max(1e-3, float(bbox[3]) - float(bbox[1]))
     return np.array([(float(bbox[0]) + float(bbox[2])) / 2.0,
-                     (float(bbox[1]) + float(bbox[3])) / 2.0, bw * bh, bh], np.float64)
+                     (float(bbox[1]) + float(bbox[3])) / 2.0, bw / bh, bh], np.float64)
 
 
 def htt_kf_bbox(mean, img_w=None, img_h=None):
-    """KF 状态前 4 维 → 像素 bbox（宽 = area / height，与 ByteTrack tlwh 还原同口径）。
+    """KF 状态前 4 维 → 像素 bbox（宽 = aspect × height，与 ByteTrack tlwh 还原同口径）。
 
     给画面尺寸时夹进画面并保证 x1>x0、y1>y0：KF 外推到画面外时不许产生倒置框（倒置框会让
     crop_square 的 side 变负、pose 输入退化成 8px）。
     """
     bh = max(1e-3, float(mean[3]))
-    bw = max(1e-3, float(mean[2]) / bh)
+    bw = max(1e-3, float(mean[2]) * bh)
     cx, cy = float(mean[0]), float(mean[1])
     box = [cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0]
     if img_w is not None and img_h is not None:
@@ -490,6 +494,39 @@ def htt_kf_advance(tr, img_w, img_h):
     return tr["kfPrior"]
 
 
+def htt_kf_snapshot(tr):
+    """本帧外推**之前**的 KF 快照 (mean, cov, prior)，供低置信冻结分支原样回滚。
+
+    为什么需要回滚：frame() 开头对全部 track 无条件 htt_kf_advance（ByteTrack multi_predict 语义），
+    先验框在这一步就带着**上一段速度**往前走了；低置信保活分支只跳过 observe/bbox 更新，如果不回滚，
+    外推后的 kfMean/kfPrior 会被当成新状态留下 → 高速后急停/握拳时 ROI 每帧继续按残余速度滑出
+    （实测 60px/帧 急停后 10 帧累计漂移 540px，手直接出 ROI）。
+    用 dict 存三份而不是就地改 tr：track 的可序列化字段与 diagnostics 口径都不变（kfSnap 用完即 pop）。
+    """
+    mean, cov = htt_kf_ensure(tr)
+    return {"mean": np.array(mean, np.float64, copy=True),
+            "cov": np.array(cov, np.float64, copy=True),
+            "prior": None if tr.get("kfPrior") is None else list(tr["kfPrior"])}
+
+
+def htt_kf_restore(tr, snap=None):
+    """把 track 的 KF 状态回滚到 htt_kf_snapshot 取的那一刻（冻结分支用），返回被回滚掉的先验。
+
+    速度一并回滚（不清零）：手再动起来/张开时，KF 仍按上一段可信速度外推，不需要重新收敛。
+    """
+    snap = snap if snap is not None else tr.get("kfSnap")
+    if snap is None:
+        return None
+    lost = tr.get("kfPrior")
+    tr["kfMean"] = np.array(snap["mean"], np.float64, copy=True)
+    tr["kfCov"] = np.array(snap["cov"], np.float64, copy=True)
+    if snap["prior"] is None:
+        tr.pop("kfPrior", None)
+    else:
+        tr["kfPrior"] = list(snap["prior"])
+    return lost
+
+
 def htt_kf_observe(tr, bbox, reactivate=False):
     """观测校正：正常帧 htt_kf_update；重捕获帧按 re_activate 语义把协方差重置回 initiate 量级。
 
@@ -518,13 +555,20 @@ def htt_center_err(a, b):
 
 
 def htt_conflict(small, big):
-    """小框是否同一只手的重复框（相对 big）：命中则返回原因串，否则 None。"""
+    """两框是否同一只手的重复框：命中则返回原因串，否则 None。**双向包含**，参数顺序无关。
+
+    包含判据的分母取**两框里更小的那个面积**（min(sa, ba)）：同一只手常同时出「紧手框」与「手+手臂大框」，
+    小框被大框吃掉 80% 以上即同手，无论调用方先传哪一个。旧版分母固定为第一个参数的面积，只检查
+    「参数 1 是否被参数 2 包含」；htt_dedupe / htt_dedupe_clusters 靠调用两次补了反向，但 frame() 的 track
+    去重、htt_dedupe_claims、htt_taken_conflict 的 bbox 一路只调一次 → 反向漏判（实测 300×300 大框 vs
+    100×100 紧手框 IoU=0.111 判为两只手，小框被大框吞掉后真手丢 track）。
+    """
     inter = hd2.inter_area(small, big)
     sa, ba = hd2.box_area(small), hd2.box_area(big)
     iou = inter / max(1e-9, sa + ba - inter)
     if iou >= IOU_DEDUPE:
         return "IoU %.3f ≥ %.2f" % (iou, IOU_DEDUPE)
-    cover = inter / max(1e-9, sa)
+    cover = inter / max(1e-9, min(sa, ba))
     if cover >= CONTAIN_DEDUPE:
         return "小框被大框包含 %.3f ≥ %.2f" % (cover, CONTAIN_DEDUPE)
     return None
@@ -1003,6 +1047,13 @@ class HttBatchPose:
             self._in_buf[i] = self._in_buf[n - 1]
         return di.decode_kps_batch(self.sess.forward(self._in_buf), tfs)[:n]
 
+    def close(self):
+        """释放 TRTSession（反序列化会话 + device buffer）；重复调用安全（HttTracker.close 会走这里）。"""
+        sess, self.sess = self.sess, None
+        closer = getattr(sess, "close", None)
+        if callable(closer):
+            closer()
+
 
 def htt_make_batch_pose(pose, engine=None, batch=BATCH_POSE_MAX):
     """按需建批量前向会话；不可用时返回 (None, 原因)，让调用方静默回落到逐手串行。
@@ -1022,6 +1073,24 @@ def htt_make_batch_pose(pose, engine=None, batch=BATCH_POSE_MAX):
                             cv2_preprocess=(BATCH_PREPROCESS == "cv2")), None
     except Exception as exc:                             # noqa: BLE001 - 回落必须留原文
         return None, "批量会话构造失败：%s: %s" % (type(exc).__name__, str(exc)[:200])
+
+
+def htt_empty_counters():
+    """全零计数器表：__init__ 与 reset() 共用一份（reset 不再重建实例，所以表结构必须只有一个定义处）。"""
+    return {"frames": 0, "trackFrames": 0, "detectFrames": 0, "posesTotal": 0,
+            "capHitFrames": 0, "capDroppedScores": [], "posesPerFrame": [],
+            "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {}, "evictedStale": 0,
+            "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0, "dedupePrePose": 0,
+            # 去重裁决诊断：保留依据分布 + 「丢掉的那个其实过了闸门」的风险计数
+            "dedupeKeepReason": htt_empty_keep_reason(), "dedupeLostHandRisk": 0,
+            "relocalizeAttempt": 0, "relocalizeOk": 0, "fullDetectFrames": 0,
+            "batchForwards": 0, "batchPoses": 0, "startupDetectFrames": 0,
+            "poseGateCands": 0, "pregate": htt_empty_pregate(),
+            "trackCount": {}, "secondMissReasons": {},
+            # —— KF 诊断（方案 A 第 5 条）：先验/观测状态分布、丢失帧数分布、pred 误差、救援 ——
+            "kfStates": {}, "lostFrames": {}, "predErrPx": [], "reactivate": 0,
+            "geomFrozenFrames": 0, "kfRollback": 0,
+            "rescueAttempts": 0, "rescueOk": 0, "lostFullDetectFrames": 0}
 
 
 class HttTracker:
@@ -1044,23 +1113,32 @@ class HttTracker:
         # spawn 档地板：低置信更新判据（score < spawn 档 = 只有 track 档把它放行）用
         self.spawn_floor = (float(geom.get("kps_mean_min_spawn", di.GATE_KPS_MEAN_MIN))
                             if geom is not None else float(di.GATE_KPS_MEAN_MIN))
+        self.reset()
+
+    def reset(self):
+        """原地复位 track 表与计数器，**复用已热身的 batch_pose**（warmup 之后清场用）。
+
+        旧版 camera_two_hand_check 的 reset 直接 `HttTracker(...)` 重建：批量子会话那个分支走
+        batch_pose=None → htt_make_batch_pose() 重新反序列化一份动态引擎并再分配一份显存，热身的旧会话
+        被丢掉又没有 close()（TRTSession 的 device buffer 要等 GC）。原地复位后引擎只加载一次，
+        复位前后 batch_pose 是同一个对象（`id()` 不变）。
+        返回 {"batchPoseReused": bool, "batchPoseId": int|None} 供调用方/自检取证。
+        """
         self.tracks, self.next_id, self.frame_idx = [], 1, 0
         self.last_detect = -(10 ** 6)
         self.last_lost_full = -(10 ** 6)      # 上次「丢失兜底全帧检测」的帧号（每 LOST_FULL_DETECT_EVERY 帧一次）
-        self.counters = {"frames": 0, "trackFrames": 0, "detectFrames": 0, "posesTotal": 0,
-                         "capHitFrames": 0, "capDroppedScores": [], "posesPerFrame": [],
-                         "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {}, "evictedStale": 0,
-                         "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0, "dedupePrePose": 0,
-                         # 去重裁决诊断：保留依据分布 + 「丢掉的那个其实过了闸门」的风险计数
-                         "dedupeKeepReason": htt_empty_keep_reason(), "dedupeLostHandRisk": 0,
-                         "relocalizeAttempt": 0, "relocalizeOk": 0, "fullDetectFrames": 0,
-                         "batchForwards": 0, "batchPoses": 0, "startupDetectFrames": 0,
-                         "poseGateCands": 0, "pregate": htt_empty_pregate(),
-                         "trackCount": {}, "secondMissReasons": {},
-                         # —— KF 诊断（方案 A 第 5 条）：先验/观测状态分布、丢失帧数分布、pred 误差、救援 ——
-                         "kfStates": {}, "lostFrames": {}, "predErrPx": [], "reactivate": 0,
-                         "geomFrozenFrames": 0,
-                         "rescueAttempts": 0, "rescueOk": 0, "lostFullDetectFrames": 0}
+        self.counters = htt_empty_counters()
+        return {"batchPoseReused": self.batch_pose is not None,
+                "batchPoseId": (id(self.batch_pose) if self.batch_pose is not None else None)}
+
+    def close(self):
+        """释放批量子会话（动态引擎的反序列化会话 + device buffer）；重复调用安全。"""
+        pose = self.batch_pose
+        self.batch_pose = None
+        closer = getattr(pose, "close", None)
+        if callable(closer):
+            closer()
+        return pose is not None
 
     def _reject(self, why, bucket):
         """spawn 拒绝计数：why ∈ score/pregate/dedupe/dedupe_pre_pose/pose_cap/full/gate/dedupe_post。"""
@@ -1558,8 +1636,11 @@ class HttTracker:
         track_diag = []
         tracks_now = list(self.tracks)
         # KF 先验：每帧对**全部** track（含 misses≥1 的 lost）各外推一次（ByteTrack multi_predict 语义），
-        # 丢失期间速度不清零，所以先验框会继续按上一段速度往前走。
+        # 丢失期间速度不清零，所以先验框会继续按上一段速度往前走。外推**前**留快照：低置信冻结分支
+        # 必须把这一帧的外推进展原样回滚，否则残余速度会一直把 ROI 往外推（见 htt_kf_snapshot）。
+        snaps = {}
         for tr in tracks_now:
+            snaps[tr["id"]] = htt_kf_snapshot(tr)
             htt_kf_advance(tr, self._w, self._h)
         batched = {}
         if self.batch_pose is not None and len(tracks_now) >= 2 and poses < POSE_CAP_FRAME:
@@ -1612,6 +1693,12 @@ class HttTracker:
                 if low_conf_geom and KEEP_PRIOR_ON_LOW_CONF:
                     self.counters["geomFrozenFrames"] += 1
                     tr["geomFrozenFrames"] = int(tr.get("geomFrozenFrames") or 0) + 1
+                    # 回滚本帧外推：kfMean/kfCov/kfPrior 回到 advance 之前的同一状态，ROI 停在最后一次
+                    # 高置信观测上，不带残余速度漂移（旧版只跳过 observe，外推结果留在状态里 → 每帧继续滑）。
+                    rolled = htt_kf_restore(tr, snaps.get(tr["id"]))
+                    if rolled is not None:
+                        self.counters["kfRollback"] += 1
+                        tr["kfRollbackFrames"] = int(tr.get("kfRollbackFrames") or 0) + 1
                 else:
                     pred_err = htt_center_err(prior, nxt)    # 同帧既有先验又有观测 → pred_err_px
                     self.counters["predErrPx"].append(pred_err)
@@ -1632,6 +1719,9 @@ class HttTracker:
                                "degraded": htt_track_degraded(tr, self.geom),
                                "geomFrozen": bool(rec["accepted"] and low_conf_geom
                                                   and KEEP_PRIOR_ON_LOW_CONF),
+                               "kfRollback": bool(rec["accepted"] and low_conf_geom
+                                                 and KEEP_PRIOR_ON_LOW_CONF
+                                                 and tr.get("kfRollbackFrames")),
                                "predErrPx": pred_err,
                                "kpsStrong": rec["kpsStrong"], "kpsScoreMean": rec["kpsScoreMean"],
                                "gateSource": rec.get("gateSource"), "kpsMeanMin": rec.get("kpsMeanMin"),
