@@ -1,10 +1,10 @@
 """双手栈最小离线冒烟：真检测器 + 真 pose 引擎跑 3 帧双手合成图，再跑 3 帧单手图。
 
 判据（末行单行 JSON）：
-  twoHand  —— .dev/fixtures/hand_two_edges_1280x720.png 跑 3 帧，至少 2 帧凑齐 2 只手，
+  twoHand  —— py/fixtures/hand_two_edges_1280x720.png 跑 3 帧，至少 2 帧凑齐 2 只手，
               且两只手 len(kps21)==21、kpsStrong==21（21 点齐）。
-  singleHand —— py/fixtures/hand.png（缺失时回落到 .dev/fixtures 下的手图）跑 3 帧，
-              每帧恰好 1 只手；找不到单手图就跳过并写 skipped 原因。
+  singleHand —— py/fixtures/hand.png 跑 3 帧，每帧恰好 1 只手。
+  两张夹具都在仓库内（不让外部 clone 静默跳过）：任一缺失 → errors 上报、ok=False、退出码 1。
 本脚本不打开摄像头、不建窗口；会话首次前向单独 warmup，不计入用例。
 """
 import json
@@ -21,22 +21,23 @@ import hand_track_two as htt                             # noqa: E402
 from trt_backend import trt_register_dll                 # noqa: E402
 
 STH_FRAMES = 3
-STH_TWO = os.path.join(ROOT, ".dev", "fixtures", "hand_two_edges_1280x720.png")
-STH_SINGLE_CANDIDATES = (
-    os.path.join(HERE, "fixtures", "hand.png"),
-    os.path.join(ROOT, ".dev", "fixtures", "hand.png"),
-)
-
-
-def sth_single_path():
-    for path in STH_SINGLE_CANDIDATES:
-        if os.path.isfile(path):
-            return path
-    return None
+STH_FIXTURES = os.path.join(HERE, "fixtures")
+STH_TWO = os.path.join(STH_FIXTURES, "hand_two_edges_1280x720.png")
+STH_SINGLE = os.path.join(STH_FIXTURES, "hand.png")
 
 
 def sth_rel(path):
     return os.path.relpath(path, ROOT).replace("\\", "/")
+
+
+def sth_missing():
+    """夹具缺失清单：夹具是仓库资产，缺一个就算失败，不许跳过。"""
+    out = []
+    for path, label in ((STH_TWO, "双手合成图"), (STH_SINGLE, "单手图")):
+        if not os.path.isfile(path):
+            out.append("夹具缺失：%s（%s）——请从仓库取出 py/fixtures/ 下该文件，"
+                       "本脚本不接受缺失后跳过" % (label, sth_rel(path)))
+    return out
 
 
 def sth_run(det, pose, thr, geom, image, tag):
@@ -75,7 +76,13 @@ def sth_import_check():
             "guard": "import 期间 VideoCapture/imshow/namedWindow 均被替换为抛异常实现"}
 
 
-res = {"ok": False, "twoHand": None, "singleHand": None, "cthcImport": None, "notes": []}
+res = {"ok": False, "twoHand": None, "singleHand": None, "cthcImport": None, "errors": [],
+       "fixtures": {"twoHand": sth_rel(STH_TWO), "singleHand": sth_rel(STH_SINGLE),
+                    "dir": sth_rel(STH_FIXTURES)},
+       "notes": []}
+missing = sth_missing()
+res["errors"].extend(missing)
+
 trt_register_dll()
 det, pose = hd2.Detector(), hd2.Pose()
 thr, geom = di.gate_thresholds(), di.gate_config()
@@ -91,21 +98,16 @@ if os.path.isfile(STH_TWO):
                       "pass": len(two_ok) >= 2 and all(
                           all(n == 21 for n in f["kps21Len"]) and
                           all(n == 21 for n in f["kpsStrong"]) for f in two_ok)}
-else:
-    res["notes"].append("双手合成图缺失：" + sth_rel(STH_TWO))
 
-single = sth_single_path()
-if single:
-    one_frames, _ = sth_run(det, pose, thr, geom, htt.htt_load(single), "smokeSingle")
-    res["singleHand"] = {"image": sth_rel(single), "frames": one_frames,
+if os.path.isfile(STH_SINGLE):
+    one_frames, _ = sth_run(det, pose, thr, geom, htt.htt_load(STH_SINGLE), "smokeSingle")
+    res["singleHand"] = {"image": sth_rel(STH_SINGLE), "frames": one_frames,
                          "handCounts": [f["handCount"] for f in one_frames],
                          "pass": all(f["handCount"] == 1 for f in one_frames)}
-else:
-    res["singleHand"] = {"skipped": "单手图不存在（py/fixtures/hand.png 与 .dev/fixtures/hand.png 均缺失）",
-                         "candidates": [sth_rel(p) for p in STH_SINGLE_CANDIDATES]}
 
-res["ok"] = (bool((res["twoHand"] or {}).get("pass")) or "skipped" in (res["twoHand"] or {})) \
-    and (bool((res["singleHand"] or {}).get("pass")) or "skipped" in (res["singleHand"] or {}))
+res["ok"] = ((not missing)
+             and bool((res["twoHand"] or {}).get("pass"))
+             and bool((res["singleHand"] or {}).get("pass")))
 try:
     res["cthcImport"] = sth_import_check()
 except Exception as exc:                                 # noqa: BLE001 - 导入副作用必须原文上报

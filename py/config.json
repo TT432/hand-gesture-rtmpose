@@ -1,24 +1,8 @@
 {
-  "mode": "camera",
-  "backend": "cpu",
-  "camera_index": 0,
-  "camera_scan_max": 6,
-  "camera_select_on_start": false,
-  "offline_image": "tests/fixtures/hand.png",
-  "record_seconds": 2.0,
-  "sample_hz": 30,
-  "min_match_score": 0.72,
-  "show_window": true,
-  "calibrate_on_start": true,
-  "open_timeout_s": 5,
-  "probe_frames": 45,
   "detect_min_score": 0.485,
   "kps_min_score": 0.3,
   "min_area_ratio": 0.005,
   "max_area_ratio": 0.6,
   "min_tip_spread": 0.45,
-  "weak_min_score": 0.3,
-  "finger_kps_min": 0.35,
-  "flip_tta": true,
-  "flip_tta_video": true
+  "weak_min_score": 0.3
 }
