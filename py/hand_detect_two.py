@@ -221,18 +221,25 @@ class Detector:
 
 
 class Pose:
-    """现有 RTMPose-Hand fp16 TRT 引擎：crop → detect_image.letterbox → SimCC 解码回 crop 坐标。"""
+    """现有 RTMPose-Hand fp16 TRT 引擎：crop → detect_image.letterbox → SimCC 解码回 crop 坐标。
+
+    归一化+CHW 重排走 detect_image.pose_nchw（单次乘加写进复用缓冲）。旧实现是
+    `(canvas.astype(float32) - MEAN) / STD` → transpose → ascontiguousarray，实测 0.58ms/次，
+    pose_nchw 0.09ms/次，数值上只差浮点结合律（tensorMaxDev 2.4e-07、21 点偏差 0.00px）。
+    """
 
     def __init__(self):
         self.sess = TRTSession(POSE_ENGINE, out_names=["simcc_x", "simcc_y"])
         self.out_names = list(self.sess.output_names)
         self.input_shape = list(self.sess.input_shape)
         self.engine_bytes = self.sess.engine_bytes
+        self._in_buf = None
 
     def infer(self, crop_rgb):
         canvas, tf = di.letterbox(crop_rgb)
-        feed = (canvas.astype("float32") - POSE_MEAN) / POSE_STD
-        tensor = np.ascontiguousarray(np.transpose(feed, (2, 0, 1))[None, ...])
+        if self._in_buf is None:           # (1,3,256,256) 输入缓冲复用：每次 pose 不新分配 786KB
+            self._in_buf = np.empty((1, 3, di.INPUT_SIZE, di.INPUT_SIZE), np.float32)
+        tensor = di.pose_nchw(canvas, out=self._in_buf)   # 单次乘加写进缓冲，无 astype/sub/div 中间数组
         return di._decode_kps(self.sess.forward(tensor), tf)   # (21,3)，crop 像素坐标
 
 

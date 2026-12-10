@@ -106,10 +106,14 @@ def letterbox(img_rgb):
     """纯 Pillow letterbox 到 INPUT_SIZE 正方形，返回 RGB uint8 画布与反变换参数。
 
     四边补边量为 0 时（正方形 crop 的常见情形）直接返回 resize 结果，不建 np.zeros 画布也不做整块赋值。
-    试过的两条更激进的路都不划算，实测记在 py/smoke_perf.py 的 steps_ms：
+    试过的三条更激进的路都不划算，实测记在 py/smoke_perf.py 的 steps_ms / blob_ablation：
       · Image.frombuffer 换成 fromarray（想省掉输入拷贝）：Pillow 的 RGB raw 通路仍会复制，
         letterboxFull 2.59ms vs fromarray 0.57 + resize 1.91 = 2.49ms，反而更慢，故留 fromarray；
-      · cv2 重采样替代 Pillow：见 CV2_* 常量注释（等价保真度下不比 PIL 快）。
+      · cv2 重采样替代 Pillow：见 CV2_* 常量注释（等价保真度下不比 PIL 快）；
+      · cv2.dnn.blobFromImage 融合（连 resize 一起做）：它内部只会 INTER_LINEAR 无抗锯齿重采样，
+        21 点偏 5.9~16px；补方形再 blob 同样偏，越 1px 硬线，故不落地（归一化段仍可用它，但实测比
+        canvas_to_nchw 慢 0.78ms/帧，见 blob_ablation / pre_batch_ab）。
+    本函数（PIL 三角滤波重采样）实测占整帧预处理的 88%~95%，是预处理唯一的真实大头。
     """
     import numpy as np
     from PIL import Image
@@ -246,6 +250,31 @@ def canvas_to_nchw(canvas, out_row, inv_b, bias_b):
     np.multiply(canvas.transpose(2, 0, 1), inv_b, out=out_row)
     out_row += bias_b
     return out_row
+
+
+# RTMPose-Hand 的归一化常量（RGB 序）：与 hand_detect_two.POSE_MEAN / POSE_STD 同值，这里单独给一份
+# 缺省值，串行/批量两条路径就不必各自维护系数（hand_detect_two 反向依赖本模块）。
+POSE_MEAN_DEFAULT = (123.675, 116.28, 103.53)
+POSE_STD_DEFAULT = (58.395, 57.12, 57.375)
+
+
+def pose_nchw(canvas, out=None, mean=None, std=None):
+    """HWC uint8 画布 → (1,3,256,256) float32 输入张量（out 给定则写进 out[0]，零分配复用）。
+
+    这是本项目实测最快且与 PIL 基线逐点一致的归一化实现：一次「乘 1/std + 加 -mean/std」写进目标
+    缓冲（canvas_to_nchw），没有 astype/sub/div/ascontiguousarray 四个中间数组。
+    cv2.dnn.blobFromImage(s) 也做过完整对照（py/smoke_perf.py 的 blob_ablation / pre_batch_ab）：数值
+    与这里逐元素相同（tensorMaxDev=0.0、21 点偏差 0.00px），但两张 crop 的完整预处理反而慢 0.78ms/帧
+    （convertTo/subtract/multiply/split 各一遍 + 每次新分配 1.6MB），所以融合优化只保留本函数，
+    blobFromImage 不参与现网路径。
+    """
+    import numpy as np
+
+    inv_b, bias_b = norm_coeffs(mean if mean is not None else POSE_MEAN_DEFAULT,
+                                std if std is not None else POSE_STD_DEFAULT)
+    buf = out if out is not None else np.empty((1, 3, INPUT_SIZE, INPUT_SIZE), np.float32)
+    canvas_to_nchw(canvas, buf[0], inv_b, bias_b)
+    return buf
 
 
 def decode_kps_batch(outs, tfs):

@@ -506,7 +506,8 @@ class HttBatchPose:
     两只手各跑一次静态前向要 2×1.39ms，合并成 B=2 只花 1.54ms。预处理默认走
     detect_image.letterbox_cv2（cv2.blur 预滤 + INTER_AREA，与 PIL 版同相位，见 CV2_PREFILTER 注释），
     cv2_preprocess=False 时回落到 PIL。infer_batch 的输入是 crop 列表，输出逐手 (21,3) crop 像素坐标；
-    闸门/手性不在这里做。
+    闸门/手性不在这里做。归一化+CHW 重排走 detect_image.canvas_to_nchw（单次乘加写进预分配缓冲），
+    实测它已不在瓶颈上（letterbox 5.35ms vs 归一化噪声量级，见 py/smoke_perf.py 的 pre_batch_ab）。
     """
 
     def __init__(self, engine=None, batch=BATCH_POSE_MAX, cv2_preprocess=True):
@@ -528,10 +529,13 @@ class HttBatchPose:
     def infer_batch(self, crops):
         """crops: [RGB uint8 crop] → (n,21,3) float32，行序与 crops 一致（1 ≤ n ≤ batch）。
 
-        不足 n<batch 时把最后一行的**归一化结果整行复制**到剩余行（同一个 crop 的采信结果与真 B=1
-        逐位一致，见 py/engines/batch_probe_parity.json）——不重复做 letterbox/归一化，单手帧因此省掉
-        一次完整预处理。归一化+转置用 detect_image.canvas_to_nchw 直接写进预分配 NCHW 缓冲：
-        单次乘加 out = canvas*(1/std) + (-mean/std)，不再每帧分配 astype/sub/div 三个大临时数组。
+        预处理拆两段：逐张 PIL letterbox（几何，scale/padX/padY 仍是原公式）+ 逐张 canvas_to_nchw 写进
+        预分配的 (batch,3,256,256) NCHW 缓冲（单次乘加 out = canvas*(1/std) + (-mean/std)，不再每帧分配
+        astype/sub/div 三个大临时数组）。两张 crop 的完整预处理实测 5.31ms，其中 letterbox 5.35ms、
+        归一化占噪声量级——归一化已经不是瓶颈，所以这里不做任何融合花活（cv2.dnn.blobFromImages 的
+        融合版数值相同但慢 0.78ms/帧，见 py/smoke_perf.py 的 pre_batch_ab）。不足 n<batch 时把最后一行
+        的**归一化结果整行复制**到剩余行（同一个 crop 的采信结果与真 B=1 逐位一致，见
+        py/engines/batch_probe_parity.json）——不重复做 letterbox/归一化，单手帧因此省掉一次完整预处理。
         """
         n = len(crops)
         if n < 1:

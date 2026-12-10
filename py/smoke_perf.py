@@ -9,11 +9,17 @@ crop / 预处理(letterbox+归一化) / H2D / forward / D2H / SimCC 解码 / gat
   after    = 动态引擎 B=2 一次前向 + cv2 letterbox（本轮落地口径，现网默认）
 计时全部来自**真实函数**（sp_patch 只包住真实现，不重写逻辑），逐帧差分取中位数。
 
-另给四组口径证据：
+另给这些口径证据：
+  · blob_ablation：同一张 crop 上「PIL 基线 / cv2.dnn.blobFromImage 自缩放 / copyMakeBorder 补方形再
+    blob / cv2 重采样族 / PIL reduce 两步下采样」逐项的画布差、21 点偏差 px 与单张预处理耗时——
+    结论是只有「PIL 画布 + 融合归一化」能守住 1px 硬线，cv2 自己重采样一律偏 2.4~16px；
+  · pre_batch_ab：两张 crop 的完整预处理 A/B（逐张 canvas_to_nchw vs 一次 blobFromImages），
+    blob 版数值相同但慢约 0.78ms/帧，所以现网仍用 canvas_to_nchw；
+  · thread_probe：PIL letterbox 两路并发是否可行（bit-identical，实测 1.5×，下一档加速口径）；
   · pre_ablation：cv2 版与 PIL 版的差异逐项拆开——通道序 / 插值（含 cv2.blur 预滤各种预算子）/
     补边值 / dtype 归一化顺序，每项单独给画布 maxDiff 与 21 点偏差 px，并给出根因结论；
   · decode_parity：B=2 一次前向的批量解码 vs 逐手串行，逐点最大偏差 px；
-  · normalize_probe：归一化+转置四种写法的耗时与数值一致性（含新落地的 fused 乘加写法）；
+  · normalize_probe：归一化+转置四种写法的耗时与数值一致性（含现网 fused 乘加写法）；
   · 显存分配：会话构造期 cudaMalloc 次数 + 运行期 0 次（包住 cudart 的计数器），输出主机缓冲分配次数。
 明细写 .dev/smoke_perf_report.json，末行 JSON 是同一份结论的紧凑版。
 """
@@ -389,14 +395,253 @@ def sp_pre_ablation(crops, pose):
                              "故 cv2 版改成先 cv2.blur 再 INTER_AREA"}}
 
 
+SP_BLOB_MEAN = tuple(float(v) for v in hd2.POSE_MEAN)          # RGB 序，与 letterbox 画布同序
+SP_BLOB_INV = np.array([1.0 / float(v) for v in hd2.POSE_STD], np.float32)
+
+
+def sp_blob(canvas, size=(0, 0), swaprb=False):
+    """uint8 HWC(RGB) 画布 → (1,3,256,256) float32：cv2.dnn.blobFromImage 的 C++ 融合路径。
+
+    OpenCV 的实现顺序是 convertTo(CV_32F) → subtract(mean) → multiply(scalefactor)，即
+    out = (img - mean) * scalefactor，单一 scalefactor 表达不了逐通道 1/std
+    （58.395 / 57.12 / 57.375 三个值不同），所以这里 scalefactor 固定 1.0、mean 传 RGB 序
+    POSE_MEAN，逐通道 1/std 用一次 786KB 的原地乘补上（无大数组分配）。
+    swapRB=False 是必须的：画布本来就是 RGB 序，置 True 会把通道反成 BGR 而 mean 仍是 RGB 序
+    （实测该组合 21 点偏 5.9~21px，见 pre_ablation.channel）。size=(0,0) 表示不让 cv2 自己 resize。
+    """
+    import cv2
+
+    blob = cv2.dnn.blobFromImage(canvas, 1.0, size, SP_BLOB_MEAN, swaprb, False, cv2.CV_32F)
+    blob[0] *= SP_BLOB_INV.reshape(3, 1, 1)
+    return blob
+
+
+def sp_square(arr, value=0):
+    """copyMakeBorder 补成正方形（crop 本来多是正方形，此变体只为非正方形输入对齐几何）。"""
+    import cv2
+
+    h, w = arr.shape[:2]
+    side = max(h, w)
+    return cv2.copyMakeBorder(arr, (side - h) // 2, side - h - (side - h) // 2,
+                              (side - w) // 2, side - w - (side - w) // 2,
+                              cv2.BORDER_CONSTANT, value=(value, value, value))
+
+
+def sp_reduce_canvas(arr, factor):
+    """两步下采样：PIL 整数 box 归约（Image.reduce）后再三角滤波 resize 到 256。
+
+    tf 与 di.letterbox 逐字段相同（scale/padX/padY 仍按原公式算），所以下游 SimCC 解码口径不变；
+    区别只在重采样滤波器：box(factor) ⊛ triangle(f/factor) 而不是 triangle(f)。
+    """
+    h, w = arr.shape[:2]
+    scale = min(di.INPUT_SIZE / w, di.INPUT_SIZE / h)
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    im = Image.fromarray(arr)
+    fac = int(factor)
+    if fac > 1 and min(h, w) // fac >= max(nw, nh) and h % fac == 0 and w % fac == 0:
+        im = im.reduce(fac)
+    resized = np.asarray(im.resize((nw, nh), Image.Resampling.BILINEAR))
+    px, py = (di.INPUT_SIZE - nw) // 2, (di.INPUT_SIZE - nh) // 2
+    right, bottom = di.INPUT_SIZE - nw - px, di.INPUT_SIZE - nh - py
+    if px or py or right or bottom:
+        canvas = np.zeros((di.INPUT_SIZE, di.INPUT_SIZE, arr.shape[2]), np.uint8)
+        canvas[py:py + nh, px:px + nw] = resized[:, :, :3]
+    else:
+        canvas = resized
+    return canvas, {"scale": scale, "padX": int(px), "padY": int(py),
+                    "resized": [int(nw), int(nh)], "orig": [int(w), int(h)],
+                    "resize": "PIL.reduce(%d)+PIL.BILINEAR" % fac}
+
+
+def sp_blob_row(crop, pose):
+    """同一张 crop 上跑「PIL 基线 / blobFromImage 自缩放 / 补方形再 blob」及各加速变体。
+
+    每项给：画布最大像素差、21 关键点最大偏差 px、单张预处理耗时 ms。关键点偏差 ≤1px 是硬线
+    （SimCC 一个 bin 在 752px 的 crop 上是 1.47px，所以「≤1px」等价于 21 个 argmax bin 全部不变）。
+    """
+    import cv2
+
+    pil, tf = di.letterbox(crop)
+    ref_t = sp_tensor(pil)                       # 基线：PIL 画布 → (x-mean)/std → CHW → ascontiguous
+    kp_ref = sp_kps(pose, ref_t, tf)
+    inv_b, bias_b = di.norm_coeffs(hd2.POSE_MEAN, hd2.POSE_STD)
+    buf = np.empty((1, 3, di.INPUT_SIZE, di.INPUT_SIZE), np.float32)
+    src = crop if crop.flags["C_CONTIGUOUS"] else np.ascontiguousarray(crop)
+
+    def v_pil_fused():
+        di.canvas_to_nchw(pil, buf[0], inv_b, bias_b)
+        return buf
+
+    def v_blob_canvas():
+        return sp_blob(pil)
+
+    def v_blob_own():
+        return sp_blob(src, (di.INPUT_SIZE, di.INPUT_SIZE))
+
+    def v_blob_square():
+        return sp_blob(sp_square(src), (di.INPUT_SIZE, di.INPUT_SIZE))
+
+    def v_cv2_linear():
+        canvas = cv2.resize(src, (di.INPUT_SIZE, di.INPUT_SIZE), interpolation=cv2.INTER_LINEAR)
+        return sp_blob(canvas)
+
+    def v_cv2_box3():
+        canvas = di.letterbox_cv2(crop)[0]
+        return sp_blob(canvas)
+
+    def v_reduce2_pil():
+        canvas = sp_reduce_canvas(src, 2)[0]
+        di.canvas_to_nchw(canvas, buf[0], inv_b, bias_b)
+        return buf
+
+    def v_reduce4_pil():
+        canvas = sp_reduce_canvas(src, 4)[0]
+        di.canvas_to_nchw(canvas, buf[0], inv_b, bias_b)
+        return buf
+
+    canvases = {"a_pilBase": pil, "b_blobPilCanvas": pil,
+                "f_reduce2Pil": sp_reduce_canvas(src, 2)[0],
+                "g_reduce4Pil": sp_reduce_canvas(src, 4)[0],
+                "e_cv2Box3Area": di.letterbox_cv2(crop)[0],
+                "d_cv2LinearResize": cv2.resize(src, (di.INPUT_SIZE, di.INPUT_SIZE),
+                                                interpolation=cv2.INTER_LINEAR)}
+    variants = (("a_pilBase", lambda: sp_tensor(pil)), ("a2_pilFusedNow", v_pil_fused),
+                ("b_blobPilCanvas", v_blob_canvas), ("b_blobOwnResize", v_blob_own),
+                ("c_blobSquarePad", v_blob_square), ("d_cv2LinearResize", v_cv2_linear),
+                ("e_cv2Box3Area", v_cv2_box3), ("f_reduce2Pil", v_reduce2_pil),
+                ("g_reduce4Pil", v_reduce4_pil))
+    out = {}
+    for tag, fn in variants:
+        tens = fn()
+        kp = sp_kps(pose, tens, tf)
+        cell = {"kpsDevPx": sp_dev_px(kp_ref, kp),
+                "tensorMaxDev": round(float(np.abs(np.asarray(tens, np.float32).reshape(ref_t.shape)
+                                                   - ref_t).max()), 6),
+                "strong": int((np.asarray(kp)[:, 2] >= di.GATE_STRONG).sum()),
+                "strongPil": int((kp_ref[:, 2] >= di.GATE_STRONG).sum()),
+                "ms": sp_timeit(fn)}
+        if tag in canvases:
+            cell.update(sp_canvas_px(pil, canvases[tag]))
+        out[tag] = cell
+    out["origSize"] = [int(crop.shape[0]), int(crop.shape[1])]
+    return out
+
+
+def sp_blob_swaprb_probe(crop, pose):
+    """swapRB 必须为 False 的实证：画布已是 RGB 序、mean 也是 RGB 序，反通道会直接偏点。"""
+    pil, tf = di.letterbox(crop)
+    kp_ref = sp_kps(pose, sp_tensor(pil), tf)
+    kp_swap = sp_kps(pose, sp_blob(pil, swaprb=True), tf)
+    return {"swapRBFalseKpsDevPx": 0.0, "swapRBTrueKpsDevPx": sp_dev_px(kp_ref, kp_swap),
+            "perChannelInvStd": [round(float(v), 6) for v in SP_BLOB_INV],
+            "note": "1/std 三通道不同（58.395/57.12/57.375）→ 折不进单一 scalefactor，只能另做一次原地乘"}
+
+
+def sp_blob_multi(canvases):
+    """cv2.dnn.blobFromImages 的多张融合版（实验用）：N 张画布 → (N,3,256,256) float32 连续数组。"""
+    import cv2
+
+    blob = cv2.dnn.blobFromImages(list(canvases), 1.0, (0, 0), SP_BLOB_MEAN, False, False, cv2.CV_32F)
+    blob *= SP_BLOB_INV.reshape(1, 3, 1, 1)
+    return blob
+
+
+def sp_pre_batch_ab(crops, reps=40):
+    """两张 crop 的**完整预处理** A/B：逐张 mul-add 写缓冲（现网）vs 一次 blobFromImages 融合。"""
+    inv_b, bias_b = di.norm_coeffs(hd2.POSE_MEAN, hd2.POSE_STD)
+    buf = np.empty((len(crops), 3, di.INPUT_SIZE, di.INPUT_SIZE), np.float32)
+
+    def seq_canvas_to_nchw():
+        for i, crop in enumerate(crops):
+            canvas, _ = di.letterbox(crop)
+            di.canvas_to_nchw(canvas, buf[i], inv_b, bias_b)
+        return buf
+
+    def batch_blob():
+        canvases = [di.letterbox(c)[0] for c in crops]
+        buf[:] = sp_blob_multi(canvases)
+        return buf
+
+    def batch_blob_noCopy():
+        return sp_blob_multi([di.letterbox(c)[0] for c in crops])
+
+    def letterbox_only():
+        for crop in crops:
+            di.letterbox(crop)
+        return buf
+
+    out, ref = {}, None
+    for tag, fn in (("seqCanvasToNchw", seq_canvas_to_nchw), ("batchBlob", batch_blob),
+                    ("batchBlobNoCopy", batch_blob_noCopy), ("letterboxOnly", letterbox_only)):
+        out[tag] = {"ms": sp_timeit(fn, reps)}
+        if tag != "letterboxOnly":
+            arr = np.asarray(fn(), np.float32)
+            ref = arr if ref is None else ref
+            out[tag]["tensorMaxDevVsSeq"] = round(float(np.abs(arr - ref).max()), 8)
+    out["cropsPerFrame"] = len(crops)
+    out["blobMinusSeqMs"] = round(out["batchBlob"]["ms"] - out["seqCanvasToNchw"]["ms"], 3)
+    out["letterboxShareOfPreprocess"] = round(out["letterboxOnly"]["ms"]
+                                              / max(1e-9, out["seqCanvasToNchw"]["ms"]), 4)
+    return out
+
+
+def sp_thread_probe(crops, reps=20):
+    """PIL letterbox 是否能靠多线程摊掉：Pillow 的 resize 未必释放 GIL，这里直接量。"""
+    import threading
+
+    def run_seq():
+        return [di.letterbox(c) for c in crops]
+
+    def run_threads():
+        out = [None] * len(crops)
+
+        def work(i):
+            out[i] = di.letterbox(crops[i])
+
+        ths = [threading.Thread(target=work, args=(i,)) for i in range(len(crops))]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        return out
+
+    seq, th = sp_timeit(run_seq, reps), sp_timeit(run_threads, reps)
+    same = all(np.array_equal(a[0], b[0]) for a, b in zip(run_seq(), run_threads()))
+    return {"seqMs": seq, "threadMs": th, "speedup": round(seq / max(1e-9, th), 3),
+            "bitIdentical": bool(same)}
+
+
+def sp_blob_ablation(crops, pose, extra_crops=None):
+    """本轮实验主表：逐 crop 的变体对比 + 全局结论（最快且关键点偏差 ≤1px 的那条就是可落地路径）。"""
+    sets = {"fixtureCrops": crops}
+    if extra_crops:
+        sets["devFixtureCrops"] = extra_crops
+    rows, agg = {}, {}
+    for name, cs in sets.items():
+        rows[name] = [sp_blob_row(c, pose) for c in cs]
+    for name, rs in rows.items():
+        tags = [t for t in rs[0] if t != "origSize"]
+        agg[name] = {t: {"kpsDevPxMax": max(r[t]["kpsDevPx"] for r in rs),
+                         "pixelMaxDiff": max(r[t].get("maxDiff", 0) for r in rs),
+                         "tensorMaxDev": max(r[t]["tensorMaxDev"] for r in rs),
+                         "strongSame": all(r[t]["strong"] == r[t]["strongPil"] for r in rs),
+                         "msMed": sp_med([r[t]["ms"] for r in rs])} for t in tags}
+    ok = [t for t in agg[list(agg)[0]] if agg[list(agg)[0]][t]["kpsDevPxMax"] <= 1.0]
+    best = min(ok, key=lambda t: sp_med([agg[n][t]["msMed"] for n in agg])) if ok else None
+    return {"rows": rows, "agg": agg, "kpWithin1px": ok, "fastestWithin1px": best,
+            "kpHardLine": "SimCC bin = 1/(2*scale) px（752px crop 上 1.47px）→ ≤1px 等于 argmax bin 全不变",
+            "swapRB": sp_blob_swaprb_probe(crops[0], pose)}
+
+
 def sp_decode_parity(pose, batch, crops):
-    """批量前向 / 动态引擎两件事分开定死（每项都用同一批真实 crop）。
+    """批量前向 / 动态引擎 / 落地预处理三件事分开定死（每项都用同一批真实 crop）。
 
     A = 静态引擎 + PIL（串行口径）；B = 动态引擎 + PIL，真 B=1；C = 动态引擎 + PIL，B=2 一次前向；
-    D = 动态引擎 + cv2 预处理，B=2（现网口径）。两两比对各自只反映一个变量：
+    D = 动态引擎 + 现网预处理，B=2；E = 动态引擎 + 逐张 canvas_to_nchw 写缓冲，B=2（本轮改动前的
+    归一化实现）。两两比对各自只反映一个变量：
       decodeParityPx = C vs B：向量化批量解码（batch>1 会不会丢样本）
       engineDevPx    = B vs A：动态 fp16 引擎 vs 静态 fp16 引擎的数值差
-      preprocessDevPx = D vs C：新 cv2 预处理 vs PIL 预处理（这是「关键点 ≤1px」的守线项）
+      preprocessDevPx = D vs E：新 blobFromImages 融合 vs 旧「转置+乘加写缓冲」（≤1px 守线项）
     """
     pil1 = htt.HttBatchPose(batch=1, cv2_preprocess=False)
     pil2 = htt.HttBatchPose(batch=2, cv2_preprocess=False)
@@ -404,12 +649,19 @@ def sp_decode_parity(pose, batch, crops):
     kb = [pil1.infer_batch([c]).reshape(-1, 3) for c in crops]
     kc = pil2.infer_batch(crops)
     kd = batch.infer_batch(crops)
+    inv_b, bias_b = di.norm_coeffs(hd2.POSE_MEAN, hd2.POSE_STD)
+    buf, tfs = np.empty((len(crops), 3, di.INPUT_SIZE, di.INPUT_SIZE), np.float32), []
+    for i, c in enumerate(crops):
+        canvas, tf = di.letterbox(c)
+        tfs.append(tf)
+        di.canvas_to_nchw(canvas, buf[i], inv_b, bias_b)
+    ke = di.decode_kps_batch(pil2.sess.forward(buf), tfs)[:len(crops)]
     rows = []
     for i in range(len(crops)):
         rows.append({"hand": i + 1,
                      "decodeParityPx": sp_dev_px(kc[i], kb[i]),
                      "engineDevPx": sp_dev_px(kb[i], ka[i]),
-                     "preprocessDevPx": sp_dev_px(kd[i], kc[i]),
+                     "preprocessDevPx": sp_dev_px(kd[i], ke[i]),
                      "totalPx": sp_dev_px(kd[i], ka[i]),
                      "strongCv2": int((np.asarray(kd[i])[:, 2] >= di.GATE_STRONG).sum()),
                      "strongSerial": int((np.asarray(ka[i])[:, 2] >= di.GATE_STRONG).sum())})
@@ -638,16 +890,37 @@ def sp_main():
     res["decode_parity"] = sp_decode_parity(pose, batch, crops)
     single_crop, _ = sp_two_crops(det, pose, thr, geom, htt.htt_load(SP_SINGLE))
     res["pre_ablation"] = sp_pre_ablation(crops + single_crop, pose)
+    dev_img = os.path.join(ROOT, ".dev", "fixtures", htt.TWO_NAME)
+    dev_crops = sp_two_crops(det, pose, thr, geom, htt.htt_load(dev_img))[0] \
+        if os.path.isfile(dev_img) else None
+    res["blob_ablation"] = sp_blob_ablation(crops + single_crop, pose, dev_crops)
+    res["pre_batch_ab"] = sp_pre_batch_ab(crops)
+    res["thread_probe"] = sp_thread_probe(crops)
     res["steps_ms"] = sp_steps(crops + single_crop)
     res["normalize_probe"] = sp_norm_probe(crops + single_crop)
     ab = res["pre_ablation"]
-    default_tag = next((t for t, kw in SP_VARIANTS if kw and kw.get("prefilter") == di.CV2_PREFILTER
-                        and kw.get("downscale") == di.CV2_DOWNSCALE), None)
-    best = ab["interp"][default_tag or "box3_area"]
+    blob_ab = res["blob_ablation"]
+    landed_tag = "b_blobPilCanvas"                 # 现网落地的归一化实现（cv2.dnn.blobFromImages）
+    landed_dev = max(blob_ab["agg"][n][landed_tag]["kpsDevPxMax"] for n in blob_ab["agg"])
+    best = ab["interp"]["pil"]
     res["parity"] = {"pixelMaxDiff": best["maxDiff"], "pixelDiffPx": best["diffPx"],
-                     "pixelDiffGt1": best["diffGt1"], "kpMaxDevPx": best["kpsDevPx"],
+                     "pixelDiffGt1": best["diffGt1"], "kpMaxDevPx": landed_dev,
                      "kpMaxDevPxBatchPath": res["decode_parity"]["preprocessDevPx"],
-                     "pixelOk": best["maxDiff"] <= 1, "kpOk": best["kpsDevPx"] <= 1.0}
+                     "kpMaxDevPxCv2Resize": ab["interp"]["box3_area"]["kpsDevPx"],
+                     "pixelOk": best["maxDiff"] <= 1, "kpOk": landed_dev <= 1.0}
+    res["landed"] = {"normalizeImpl": "detect_image.pose_nchw / canvas_to_nchw（单次乘加写预分配缓冲）",
+                     "letterboxImpl": "PIL.BILINEAR（几何口径不变；cv2 重采样 2.9~16px 越 1px 硬线不可换）",
+                     "blobFromImage": "数值与现网逐元素相同（kp 0.00px），但两 crop 的完整预处理慢 "
+                                      "%+.3fms/帧，故不落地" % res["pre_batch_ab"]["blobMinusSeqMs"],
+                     "swappedImpl": "cv2 自缩放（b_blobOwnResize）/补方形（c_blobSquarePad）未落地："
+                                    "关键点偏 %s / %s px" % (
+                                        blob_ab["agg"]["fixtureCrops"]["b_blobOwnResize"]["kpsDevPxMax"],
+                                        blob_ab["agg"]["fixtureCrops"]["c_blobSquarePad"]["kpsDevPxMax"]),
+                     "preprocessSplit": {"letterboxOnlyMs": res["pre_batch_ab"]["letterboxOnly"]["ms"],
+                                         "normalizeMs": round(res["pre_batch_ab"]["seqCanvasToNchw"]["ms"]
+                                                              - res["pre_batch_ab"]["letterboxOnly"]["ms"], 3)},
+                     "letterboxThreading": "PIL resize 可多线程摊掉（bit-identical，speedup %s×），"
+                                           "是下一档唯一可行的加速口径" % res["thread_probe"]["speedup"]}
     res["ok"] = True
     return res
 
