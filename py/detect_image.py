@@ -1,0 +1,454 @@
+"""离线手部 21 点推理：优先 rtmlib，否则直接跑 RTMPose-Hand 的 OpenMMLab ONNX。
+
+输出一行 JSON（probe 模式读取末行）。模型缓存落在 py/models/。
+"""
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import sys
+import time
+import urllib.request
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+IMG_DEFAULT = os.path.join(ROOT, "tests", "fixtures", "hand.png")
+MODELS_DIR = os.path.join(ROOT, "py", "models")
+SDK_INDEX = "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/"
+DIRECT_ZIP = ("rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320.zip")
+INPUT_SIZE = 256
+SPLIT = 2.0
+# 官方 bbox_xyxy2cs / top_down 约定：检测框按原样使用（外扩 1.0 = 不额外放大）。
+BBOX_EXPAND = 1.0
+FLIP_TTA_DEFAULT = True
+
+# hand5 21 点：0 腕；拇指 1-4(CMC/MCP/IP/TIP)；食指 5-8(MCP/PIP/DIP/TIP) …
+MCP = {"index": 5, "middle": 9, "ring": 13, "pinky": 17}
+PIP = {"index": 6, "middle": 10, "ring": 14, "pinky": 18}
+DIP = {"index": 7, "middle": 11, "ring": 15, "pinky": 19}
+TIP = {"index": 8, "middle": 12, "ring": 16, "pinky": 20}
+WRIST, THUMB_MCP, THUMB_IP, THUMB_TIP = 0, 2, 3, 4
+
+
+def _http_get(url, timeout=120):
+    req = urllib.request.Request(url, headers={"User-Agent": "gesture-hand-probe/1"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.read()
+
+
+def ensure_model():
+    """在官方 onnx_sdk 目录里挑 hand5 的 RTMPose zip，下载并解压到 py/models/。"""
+    info = {"indexUrl": SDK_INDEX, "http": None, "bytes": 0, "sha256": None, "zip": None,
+            "onnx": None, "cached": False}
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    existing = [f for f in os.listdir(MODELS_DIR) if f.endswith(".onnx")]
+    if existing:
+        info.update({"cached": True, "onnx": os.path.join(MODELS_DIR, existing[0])})
+        return info
+
+    status, body = _http_get(SDK_INDEX)
+    info["indexHttp"] = status
+    info["indexBytes"] = len(body)
+    hrefs = re.findall(r'href="([^"]+\.zip)"', body.decode("utf-8", "replace"))
+    hand = [h for h in hrefs if "hand5" in h.lower()]
+    if hand:
+        hand.sort(key=lambda h: (0 if "rtmpose-m" in h else 1, len(h)))
+        zip_rel = hand[0].split("/")[-1]
+    else:  # 索引页实测返回 200/0 字节，回落到官方直链文件名
+        zip_rel = DIRECT_ZIP
+    zip_url = SDK_INDEX + zip_rel
+
+    status, blob = _http_get(zip_url)
+    info.update({"http": status, "zipUrl": zip_url, "zip": zip_rel,
+                 "bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()})
+    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+        names = [n for n in zf.namelist() if n.endswith(".onnx")]
+        if not names:
+            raise RuntimeError("zip has no .onnx: " + ",".join(zf.namelist()[:20]))
+        name = sorted(names, key=len)[0]
+        target = os.path.join(MODELS_DIR, os.path.basename(name))
+        with open(target, "wb") as fh:
+            fh.write(zf.read(name))
+    info["onnx"] = target
+    return info
+
+
+def letterbox(img_rgb):
+    """纯 Pillow letterbox 到 INPUT_SIZE 正方形，返回 RGB uint8 画布与反变换参数。"""
+    import numpy as np
+    from PIL import Image
+
+    h, w = img_rgb.shape[:2]
+    scale = min(INPUT_SIZE / w, INPUT_SIZE / h)
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    resized = np.asarray(Image.fromarray(img_rgb).resize((nw, nh), Image.Resampling.BILINEAR))
+    pad_x, pad_y = (INPUT_SIZE - nw) // 2, (INPUT_SIZE - nh) // 2
+    canvas = np.zeros((INPUT_SIZE, INPUT_SIZE, 3), dtype=np.uint8)
+    canvas[pad_y:pad_y + nh, pad_x:pad_x + nw] = resized[:, :, :3]
+    return canvas, {"scale": scale, "padX": int(pad_x), "padY": int(pad_y),
+                    "resized": [int(nw), int(nh)], "orig": [int(w), int(h)],
+                    "resize": "PIL.BILINEAR"}
+
+
+def flip_tta_enabled(config_path=None):
+    """读 py/config.json 的 flip_tta（缺省 True，与官方 hand5 config 的 flip_test=True 对齐）。"""
+    target = config_path or os.path.join(ROOT, "py", "config.json")
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict) and "flip_tta" in raw:
+            return bool(raw["flip_tta"])
+    except (OSError, ValueError, TypeError):
+        pass
+    return FLIP_TTA_DEFAULT
+
+
+def flip_map(kps, width):
+    """水平翻转图上的 kps 映射回原坐标系：连续坐标 x -> width - x（y、分数不变）。"""
+    import numpy as np
+
+    arr = np.array(kps, dtype=np.float32, copy=True)
+    arr[:, 0] = float(width) - arr[:, 0]
+    return arr
+
+
+def flip_merge(kps, kps_flip, width):
+    """官方 flip_test 口径：翻转结果映射回原坐标系后坐标取平均、分数取 min。"""
+    import numpy as np
+
+    base = np.array(kps, dtype=np.float32, copy=True)
+    back = flip_map(kps_flip, width)
+    n = min(len(base), len(back))
+    out = np.empty((n, 3), dtype=np.float32)
+    out[:, 0] = (base[:n, 0] + back[:n, 0]) / 2.0
+    out[:, 1] = (base[:n, 1] + back[:n, 1]) / 2.0
+    out[:, 2] = np.minimum(base[:n, 2], back[:n, 2])
+    return out
+
+
+def detect_with_flip(img_rgb, infer, enabled=True):
+    """同一输入推理两次（原图 + 水平翻转）再按官方口径合并，返回 (n, 3) 的 numpy kps。
+
+    img_rgb 为 HxWx3 RGB 数组；infer(rgb) 必须返回**该图自身像素坐标系**下的 (n, 3) kps。
+    enabled=False 退化成单次推理，行为与只有原图时逐字节相同。
+    """
+    import numpy as np
+
+    base = infer(img_rgb)
+    if not enabled:
+        return np.array(base, dtype=np.float32, copy=True)
+    width = int(np.asarray(img_rgb).shape[1])
+    flipped = infer(np.ascontiguousarray(np.asarray(img_rgb)[:, ::-1]))
+    return flip_merge(base, flipped, width)
+
+
+def _decode_kps(outs, tf):
+    """SimCC 解码到「输入画布对应原图像素」：argmax / SPLIT，分数取 min(max_x, max_y)。"""
+    import numpy as np
+
+    xs = ys = None
+    for out in outs:
+        arr = np.asarray(out)
+        if arr.ndim != 3:
+            continue
+        if xs is None:
+            xs = arr[0]
+        elif ys is None:
+            ys = arr[0]
+    if xs is None or ys is None:
+        raise RuntimeError("unexpected onnx outputs: " + str([np.asarray(o).shape for o in outs]))
+    ix = np.argmax(xs, axis=1).astype(np.float32)
+    iy = np.argmax(ys, axis=1).astype(np.float32)
+    kps = np.empty((int(xs.shape[0]), 3), dtype=np.float32)
+    kps[:, 0] = (ix / SPLIT - tf["padX"]) / tf["scale"]
+    kps[:, 1] = (iy / SPLIT - tf["padY"]) / tf["scale"]
+    kps[:, 2] = np.minimum(xs.max(axis=1), ys.max(axis=1))   # 官方 get_simcc_maximum
+    return kps
+
+
+def run_onnx(img_rgb, model_path, flip=None):
+    """整帧推理；flip=None 时按 config.json 的 flip_tta（缺省 true）做水平翻转 TTA。"""
+    import numpy as np
+    import onnxruntime as ort
+
+    sess_opts = ort.SessionOptions()
+    sess_opts.log_severity_level = 3
+    providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider")
+                 if p in ort.get_available_providers()]
+    sess = ort.InferenceSession(model_path, sess_opts, providers=providers)
+    inp = sess.get_inputs()[0]
+    is_uint8 = "uint8" in inp.type
+    shape = list(inp.shape)
+    nhwc = len(shape) == 4 and shape[-1] == 3
+    meta = {}
+
+    def infer(rgb):
+        canvas, tf = letterbox(rgb)
+        meta["transform"] = tf
+        feed = canvas.astype("float32")
+        if is_uint8:
+            feed = feed.astype("uint8")
+        else:
+            feed = (feed - np.array([123.675, 116.28, 103.53], dtype="float32")) / \
+                   np.array([58.395, 57.12, 57.375], dtype="float32")
+        tensor = feed[None, ...] if nhwc else np.transpose(feed, (2, 0, 1))[None, ...]
+        outs = sess.run(None, {inp.name: tensor})
+        meta["outputs"] = [list(np.asarray(o).shape) for o in outs]
+        return _decode_kps(outs, tf)
+
+    tta = flip_tta_enabled() if flip is None else bool(flip)
+    merged = detect_with_flip(img_rgb, infer, tta)
+    kps = [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 4)] for p in merged]
+    meta.update({"source": "onnx", "onnx": os.path.basename(model_path),
+                 "inputType": inp.type, "inputName": inp.name,
+                 "providers": sess.get_providers(), "flipTTA": tta})
+    return kps, meta
+
+
+def run_rtmlib(img_bgr):
+    from rtmlib import RTMPose  # type: ignore
+
+    model = RTMPose(model="https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/"
+                          "onnx_sdk/rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320.zip",
+                    model_input_size=(INPUT_SIZE, INPUT_SIZE))
+    kps_all, scores_all = model(img_bgr)
+    kps = []
+    if len(kps_all):
+        for pt, sc in zip(kps_all[0], scores_all[0]):
+            kps.append([round(float(pt[0]), 2), round(float(pt[1]), 2), round(float(sc), 4)])
+    return kps, {"source": "rtmlib", "providers": model.session.get_providers()
+                 if hasattr(model, "session") else []}
+
+
+def _dist(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def kps_scores(kps):
+    """21 点分数列 → fold.FoldClassifier.states(kps_score=...) 的输入；缺点时按 1.0 兜底。
+
+    kps 可以是 (21,3) 的 numpy 数组或 [[x, y, score], ...]；分数在第 3 列（与解码口径一致）。
+    """
+    out = []
+    for point in kps:
+        seq = list(point)
+        out.append(float(seq[2]) if len(seq) >= 3 else 1.0)
+    return out
+
+
+def _angle(a, b, c):
+    """顶点 b 处的外张角（度）。"""
+    v1 = (a[0] - b[0], a[1] - b[1])
+    v2 = (c[0] - b[0], c[1] - b[1])
+    n1 = math.hypot(*v1)
+    n2 = math.hypot(*v2)
+    if n1 < 1e-6 or n2 < 1e-6:
+        return 0.0
+    cos = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))
+    return math.degrees(math.acos(cos))
+
+
+def compute_metrics(kps):
+    palm = _dist(kps[WRIST], kps[MCP["middle"]])
+    out = {"palmScalePx": round(palm, 2), "fingers": {}}
+    if palm < 1e-6:
+        return out
+    for name in MCP:
+        mcp, pip, dip, tip = kps[MCP[name]], kps[PIP[name]], kps[DIP[name]], kps[TIP[name]]
+        spread = (_angle(mcp, pip, dip) + _angle(pip, dip, tip)) / 260.0
+        bone = (_dist(mcp, pip) + _dist(pip, dip) + _dist(dip, tip)) / palm
+        out["fingers"][name] = {
+            "pipDipSpreadOver260": round(spread, 4),
+            "tipToWristOverPalm": round(_dist(tip, kps[WRIST]) / palm, 4),
+            "bonesOverPalm": round(bone, 4),
+        }
+    out["thumb"] = {
+        "ipSpreadOver150": round(_angle(kps[THUMB_MCP], kps[THUMB_IP], kps[THUMB_TIP]) / 150.0, 4),
+        "tipToIndexMcpOverPalm": round(_dist(kps[THUMB_TIP], kps[MCP["index"]]) / palm, 4),
+    }
+    return out
+
+
+# —— 解剖学闸门（fail-closed）：数值口径见 py/README-gate.md ——
+GATE_MIN_SCORE_DEFAULT = 0.5      # 框级置信度 = 21 点峰值均值（本模型无 bbox head）
+GATE_KPS_MIN_DEFAULT = 0.35       # 单点最低峰值
+GATE_CHAIN_RANGE = (0.55, 1.35)   # 中指链长 / 掌尺度
+GATE_STRONG = 0.3
+# 几何 / 弱手阈值改为 py/config.json 驱动（不再写死在代码里），缺省值 = 原常量：
+#   min_area_ratio 0.005 / max_area_ratio 0.60：真手 6.46%(33) ~ 34.53%(1402)，空场景帧 2.25%，
+#     sunglasses 0.0%（21 点共线成一条竖线、宽度 0）→ 下限只用于挡退化框，不抬高。
+#   min_tip_spread 0.45：真手 0.88(784) ~ 2.14(33)，sunglasses 0.03（无指尖展开）；
+#     空场景帧 28.39（方向相反、不可分），故这条不作为拦负样本的手段。
+#   weak_min_score 0.30：空场景两次各 45 帧里，几何合格帧的 bboxScore 上限 0.2421 / 0.182
+#     （全帧上限 0.3039 那帧几何不过，被硬闸门挡掉），真手裁剪 0.3778 / 正样本 0.5082 → 0.30 落在这段空档。
+GATE_GEOM_DEFAULT = {"min_area_ratio": 0.005, "max_area_ratio": 0.60,
+                     "min_tip_spread": 0.45, "weak_min_score": 0.30}
+GATE_SOFT_PREFIX = ("bboxScore", "kpsScoreMin")   # 只挡分数的软闸门，几何闸门一律硬
+_GATE_GEOM = None
+
+
+def gate_metrics(kps, frame_w, frame_h):
+    """手框置信度 + 解剖学比值；纯数学，不碰会话。kps 为 (21,3) 序列。"""
+    pts = [(float(p[0]), float(p[1])) for p in kps]
+    scores = [float(p[2]) for p in kps]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    bbox = [min(xs), min(ys), max(xs), max(ys)]
+    palm = _dist(pts[WRIST], pts[MCP["middle"]])
+    chain = (_dist(pts[MCP["middle"]], pts[PIP["middle"]])
+             + _dist(pts[PIP["middle"]], pts[DIP["middle"]])
+             + _dist(pts[DIP["middle"]], pts[TIP["middle"]]))
+    tips = [pts[THUMB_TIP], pts[TIP["index"]], pts[TIP["middle"]],
+            pts[TIP["ring"]], pts[TIP["pinky"]]]
+    spread = max((_dist(a, b) for i, a in enumerate(tips) for b in tips[i + 1:]), default=0.0)
+    area = max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1])
+    frame_area = float(max(1, int(frame_w) * int(frame_h)))
+    out = {"bbox": [round(v, 2) for v in bbox],
+           "bboxScore": round(sum(scores) / len(scores), 4),
+           "kpsScoreMean": round(sum(scores) / len(scores), 4),
+           "kpsScoreMin": round(min(scores), 4),
+           "strongCount": int(sum(1 for s in scores if s >= GATE_STRONG)),
+           "palmSpanPx": round(palm, 2), "chainPx": round(chain, 2),
+           "tipSpreadPx": round(spread, 2), "areaOverFrame": round(area / frame_area, 6)}
+    out["chainOverPalm"] = round(chain / palm, 4) if palm > 1e-6 else 0.0
+    out["tipSpreadOverPalm"] = round(spread / palm, 4) if palm > 1e-6 else 0.0
+    return out
+
+
+def gate_reasons(m, min_score, kps_min, geom=None):
+    """返回未通过的条件列表；空列表 = 通过。任一条不满足即丢弃（fail-closed）。"""
+    g = geom or gate_config()
+    bad = []
+    if m["bboxScore"] < float(min_score):
+        bad.append("bboxScore %.4f < %.2f" % (m["bboxScore"], float(min_score)))
+    if m["kpsScoreMin"] < float(kps_min):
+        bad.append("kpsScoreMin %.4f < %.2f" % (m["kpsScoreMin"], float(kps_min)))
+    lo, hi = GATE_CHAIN_RANGE
+    if not lo <= m["chainOverPalm"] <= hi:
+        bad.append("chainOverPalm %.4f not in [%.2f,%.2f]" % (m["chainOverPalm"], lo, hi))
+    tip_min = float(g["min_tip_spread"])
+    if m["tipSpreadOverPalm"] < tip_min:
+        bad.append("tipSpreadOverPalm %.4f < %.2f" % (m["tipSpreadOverPalm"], tip_min))
+    am, ax = float(g["min_area_ratio"]), float(g["max_area_ratio"])
+    if not am <= m["areaOverFrame"] <= ax:
+        bad.append("areaOverFrame %.6f not in [%.3f,%.2f]" % (m["areaOverFrame"], am, ax))
+    return bad
+
+
+def gate_config(config_path=None):
+    """py/config.json 的几何/弱手阈值（缺省回落 GATE_GEOM_DEFAULT）；进程内只读一次。"""
+    global _GATE_GEOM
+    if config_path is None and _GATE_GEOM is not None:
+        return _GATE_GEOM
+    geom = dict(GATE_GEOM_DEFAULT)
+    target = config_path or os.path.join(ROOT, "py", "config.json")
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            for key in geom:
+                if key in raw:
+                    geom[key] = float(raw[key])
+    except (OSError, ValueError, TypeError):
+        pass
+    if config_path is None:
+        _GATE_GEOM = geom
+    return geom
+
+
+def gate_verdict(m, min_score, kps_min, geom=None):
+    """分级闸门：几何异常一律丢弃；仅分数不足但框级分数达 weak_min_score 的手保留为弱手。
+
+    返回 {"bad", "soft", "hard", "weak", "drop"}：soft = 只挡分数的软闸门，hard = 几何闸门。
+    弱手要求几何全过（链长/间距/面积都在范围内），因此不会与「几何异常」混淆。
+    """
+    g = geom or gate_config()
+    bad = gate_reasons(m, min_score, kps_min, g)
+    if not bad:
+        return {"bad": [], "soft": [], "hard": [], "weak": False, "drop": False}
+    soft = [b for b in bad if b.startswith(GATE_SOFT_PREFIX)]
+    hard = [b for b in bad if not b.startswith(GATE_SOFT_PREFIX)]
+    weak = bool(soft) and not hard and m["bboxScore"] >= float(g["weak_min_score"])
+    return {"bad": bad, "soft": soft, "hard": hard, "weak": weak, "drop": not weak}
+
+
+def gate_thresholds(config_path=None):
+    """从 py/config.json 读 detect_min_score / kps_min_score，缺省回落到常量。"""
+    target = config_path or os.path.join(ROOT, "py", "config.json")
+    min_score, kps_min = GATE_MIN_SCORE_DEFAULT, GATE_KPS_MIN_DEFAULT
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            min_score = float(raw.get("detect_min_score", min_score))
+            kps_min = float(raw.get("kps_min_score", kps_min))
+    except (OSError, ValueError, TypeError):
+        pass
+    return min_score, kps_min
+
+
+def main():
+    t0 = time.time()
+    img_path = sys.argv[1] if len(sys.argv) > 1 else IMG_DEFAULT
+    result = {"ok": False, "model": None, "providers": [], "hands": 0, "ms": 0,
+              "keypoints": None, "download": {}, "image": img_path, "error": None,
+              "scores": None, "gate": [], "thresholds": None, "flipTTA": None, "weak": None}
+    try:
+        import numpy as np
+        from PIL import Image
+
+        if not os.path.isfile(img_path):
+            raise RuntimeError("image missing: " + img_path)
+        with Image.open(img_path) as pil:
+            img = np.asarray(pil.convert("RGB"))
+        if img is None or img.size == 0:
+            raise RuntimeError("image decode failed")
+        result["imageSize"] = [int(img.shape[1]), int(img.shape[0])]
+        result["imageLoader"] = "PIL"
+        try:
+            import onnxruntime as ort
+            result["providers"] = list(ort.get_available_providers())
+        except Exception:  # noqa: BLE001
+            result["providers"] = []
+
+        try:
+            kps, meta = run_rtmlib(img)
+        except Exception as exc:  # noqa: BLE001 - rtmlib 缺失/失败即降级到 ONNX
+            result["rtmlibError"] = type(exc).__name__ + ": " + str(exc)[:200]
+            result["download"] = ensure_model()
+            kps, meta = run_onnx(img, result["download"]["onnx"])
+        result["model"] = meta.get("onnx") or meta.get("source")
+        result["run"] = meta
+        result["flipTTA"] = meta.get("flipTTA")
+        if meta.get("providers"):
+            result["providers"] = meta["providers"]
+
+        min_score, kps_min = gate_thresholds()
+        geom = gate_config()
+        gm = gate_metrics(kps, img.shape[1], img.shape[0])
+        verdict = gate_verdict(gm, min_score, kps_min, geom)
+        strong = [k for k in kps if k[2] >= GATE_STRONG]
+        result["thresholds"] = {"detect_min_score": min_score, "kps_min_score": kps_min,
+                                "geom": geom}
+        result["scores"] = {k: gm[k] for k in ("bboxScore", "kpsScoreMean", "kpsScoreMin",
+                                              "bbox", "palmSpanPx", "chainOverPalm",
+                                              "tipSpreadOverPalm", "areaOverFrame")}
+        result["gate"] = verdict["bad"]
+        result["weak"] = verdict["weak"]
+        result["hands"] = 1 if (len(strong) >= 5 and not verdict["drop"]) else 0
+        result["keypoints"] = kps
+        if result["hands"]:
+            result["metrics"] = compute_metrics(kps)
+        result["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        result["error"] = type(exc).__name__ + ": " + str(exc)[:400]
+        result["traceback"] = traceback.format_exc()[-1500:]
+    result["ms"] = int((time.time() - t0) * 1000)
+    print(json.dumps(result, ensure_ascii=True))
+
+
+if __name__ == "__main__":
+    main()

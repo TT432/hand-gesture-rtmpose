@@ -1,0 +1,19 @@
+# 环境与缓存
+.venv/
+.venv-trt/
+__pycache__/
+*.pyc
+
+# 大体积依赖与可重建产物（用 py/fetch_model.py、py/hand_det_fetch.py、py/trt_build.py 重建）
+third_party/TensorRT/
+node_modules/
+py/engines/
+py/models/
+
+# 本地运行态、证据与私人影像
+.dev/
+.dsh/
+_shots/
+.research/
+*.pid
+*.log

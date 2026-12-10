@@ -1,0 +1,305 @@
+"""TensorRT 前向会话：对外暴露与 onnxruntime.InferenceSession 相同的最小签名。
+
+用法与 ORT 完全一致：```
+    sess = TRTSession("py/engines/end2end_fp16.engine")
+    outs = sess.run(None, {sess.input_name: tensor_fp32_nchw})   # -> list[np.ndarray]
+```
+构造时自行注册 TensorRT DLL 目录（third_party/TensorRT/bin 优先，其次 py/trt_dll_dir.txt 首行）
+并把该目录前置进本进程 PATH；注册（含 cudart 目录）全部早于 import tensorrt，且 add_dll_directory
+返回的句柄由模块级 _DLL_DIR_HANDLES 持有（句柄被回收等于撤销注册）；engine 不存在抛
+TRTEngineMissing、DLL/cudart 缺失抛 TRTDllMissing，两者都是 RuntimeError 子类，异常文本里带具体
+路径与已探测目录，不做静默回落。
+py/trt_bench.py 与本模块共用同一份实现（bench 只把 run() 换成 forward 计时）。
+"""
+import ctypes
+import glob
+import os
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENGINES_REL = os.path.join("py", "engines")
+# backend 名 → engine 文件名（track.py / app.py 的取值都经这里，避免多处各写一遍）
+TRT_ENGINES = {"trt-fp32": "end2end_fp32.engine", "trt-fp16": "end2end_fp16.engine"}
+DLL_DIR_FILE = os.path.join(ROOT, "py", "trt_dll_dir.txt")
+DLL_DIR_DEFAULT = os.path.join(ROOT, "third_party", "TensorRT", "bin")
+CUDA_BIN = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6\bin"
+H2D, D2H = 1, 2                                          # cudaMemcpyKind
+_DLL = None                                              # 进程内只解析一次，句柄必须活到进程结束
+_DLL_DIR_HANDLES = []        # add_dll_directory 的返回值：句柄一旦被 GC，该目录注册立即撤销
+_DLL_DIRS_ADDED = set()      # 已注册目录（normcase）→ 重复调用不重复注册
+
+
+class TRTBackendMissing(RuntimeError):
+    """TensorRT 后端不可用的基类（engine 缺失 / DLL 缺失）。"""
+
+
+class TRTEngineMissing(TRTBackendMissing):
+    """engine 文件不存在或反序列化失败。"""
+
+
+class TRTDllMissing(TRTBackendMissing):
+    """TensorRT python 绑定或 cudart DLL 缺失。"""
+
+
+def trt_engine_path(backend):
+    """"trt-fp16" → <项目根>/py/engines/end2end_fp16.engine；未知取值抛 ValueError。"""
+    name = TRT_ENGINES.get(str(backend))
+    if name is None:
+        raise ValueError("backend 只支持 %s，收到 %r"
+                         % ("/".join(["cpu"] + list(TRT_ENGINES)), backend))
+    return os.path.join(ROOT, ENGINES_REL, name)
+
+
+def trt_dll_candidates(dll_dir=None):
+    """[(目录, 来源)]：显式目录优先，否则 trt_dll_dir.txt 首行 → third_party/TensorRT/{bin,lib}。"""
+    if dll_dir:
+        return [(os.path.expanduser(os.path.expandvars(str(dll_dir))), "explicit")]
+    cands = []
+    try:
+        with open(DLL_DIR_FILE, "r", encoding="utf-8-sig") as fh:
+            first = (fh.readline() or "").strip().strip('"').strip("'")
+    except OSError:
+        first = ""
+    if first:
+        cands.append((os.path.expanduser(os.path.expandvars(first)), "trt_dll_dir.txt"))
+    cands.append((DLL_DIR_DEFAULT, "third_party/TensorRT/bin"))
+    cands.append((os.path.join(ROOT, "third_party", "TensorRT", "lib"), "third_party/TensorRT/lib"))
+    return cands
+
+
+def dll_dir_register(path):
+    """把目录加进本进程 DLL 搜索路径：句柄收进模块级 _DLL_DIR_HANDLES，同一目录只注册一次。
+
+    Windows 3.8+ 的 os.add_dll_directory 返回的句柄被回收即撤销该目录，故不能就地丢弃返回值；
+    返回 "added" / "cached"（已注册过）/ "unsupported"（无该 API 或调用失败，此时靠 PATH 兜底）。
+    """
+    target = os.path.abspath(str(path))
+    key = os.path.normcase(target)
+    if key in _DLL_DIRS_ADDED:
+        return "cached"
+    _DLL_DIRS_ADDED.add(key)                # 先占位：add_dll_directory 不可用时也不反复尝试
+    try:
+        handle = os.add_dll_directory(target)
+    except (OSError, AttributeError):
+        return "unsupported"
+    if handle is None:
+        return "unsupported"
+    _DLL_DIR_HANDLES.append(handle)         # 引用活到进程结束 = 目录注册不失效
+    return "added"
+
+
+def trt_register_dll(dll_dir=None):
+    """命中含 nvinfer*.dll 的目录即 add_dll_directory + 前置 PATH，返回解析结果（含 tried）。"""
+    global _DLL
+    if dll_dir is None and _DLL is not None:
+        return _DLL
+    tried = []
+    for path, origin in trt_dll_candidates(dll_dir):
+        if not os.path.isdir(path):
+            tried.append(path + " 不存在")
+            continue
+        hits = sorted(glob.glob(os.path.join(path, "nvinfer*.dll")))
+        if not hits:
+            tried.append(path + " 无 nvinfer*.dll")
+            continue
+        registered = dll_dir_register(path)
+        os.environ["PATH"] = path + os.pathsep + os.environ.get("PATH", "")
+        info = {"dir": path, "source": origin, "nvinfer": [os.path.basename(h) for h in hits],
+                "registered": registered, "tried": tried}
+        if dll_dir is None:
+            _DLL = info
+        return info
+    if dll_dir is not None:
+        raise TRTDllMissing("TensorRT DLL 目录不可用（%s）：%s" % (dll_dir, " | ".join(tried)))
+    return {"dir": None, "source": None, "nvinfer": [], "registered": None, "tried": tried}
+
+
+def trt_cuda_dirs(dll_dir=None):
+    out = [CUDA_BIN]
+    for key in ("CUDA_PATH", "CUDA_PATH_V12_6"):
+        val = os.environ.get(key)
+        if val:
+            out.append(os.path.join(val, "bin"))
+    if dll_dir:
+        out.append(dll_dir)
+    seen, uniq = set(), []
+    for d in out:
+        if d and os.path.isdir(d) and d.lower() not in seen:
+            seen.add(d.lower())
+            uniq.append(d)
+    return uniq
+
+
+def trt_register_cuda(dll_dir=None):
+    """把 cudart 所在目录注册进 DLL 搜索路径，返回目录列表（幂等，句柄由模块级列表持有）。
+
+    nvinfer*.dll 依赖 cudart64_*.dll，因此这一步必须早于任何 import tensorrt / 构造 Runtime。
+    """
+    dirs = trt_cuda_dirs(dll_dir)
+    for d in dirs:
+        dll_dir_register(d)
+    return dirs
+
+
+def trt_load_cudart(dll_dir=None):
+    """Windows 无 pycuda：直接用 ctypes 调 CUDA toolkit 的 cudart 做显存分配/搬运。"""
+    dirs = trt_register_cuda(dll_dir)
+    for d in dirs:
+        for name in ("cudart64_13.dll", "cudart64_12.dll", "cudart64_11.dll"):
+            cand = os.path.join(d, name)
+            if os.path.isfile(cand):
+                return ctypes.WinDLL(cand)
+    raise TRTDllMissing("cudart 缺失（cudart64_13/12/11.dll）：已搜索 "
+                        + " | ".join(dirs or ["<无可用目录>"]))
+
+
+def trt_import(dll_dir=None):
+    """先注册 TensorRT 与 cudart 的 DLL 目录，再 import tensorrt；失败原文（含缺失 DLL 名）进异常。"""
+    info = trt_register_dll(dll_dir)
+    trt_register_cuda(dll_dir)                            # cudart 必须先于 nvinfer 就位
+    try:
+        import tensorrt as trt
+    except BaseException as exc:                          # noqa: BLE001 - 原文必须原样保留
+        win = getattr(exc, "winerror", None)
+        raise TRTDllMissing("import tensorrt 失败（DLL 目录=%s）：%s: %s%s"
+                            % (info["dir"] or "未解析到", type(exc).__name__, exc,
+                               (" [winerror=%s]" % win) if win else "")) from exc
+    return trt, info
+
+
+def _io_names(engine, trt):
+    """TRT 10/11 的 tensor API 与老 binding API 都列一遍，返回 [(name, shape, dtypeStr, isInput)]。"""
+    out = []
+    if hasattr(engine, "num_io_tensors"):
+        mode_in = getattr(getattr(trt, "TensorIOMode", None), "INPUT", None)
+        for i in range(int(engine.num_io_tensors)):
+            name = engine.get_tensor_name(i)
+            shape = [int(d) for d in engine.get_tensor_shape(name)]
+            dt = str(engine.get_tensor_dtype(name))
+            mode = engine.get_tensor_mode(name)
+            is_in = (str(mode) == str(mode_in)) if mode_in is not None else int(mode) == 0
+            out.append((name, shape, dt, is_in))
+        return out
+    for i in range(int(engine.num_bindings)):
+        out.append((engine.get_binding_name(i), [int(d) for d in engine.get_binding_shape(i)],
+                    str(engine.get_binding_dtype(i)), bool(engine.binding_is_input(i))))
+    return out
+
+
+def _np_dtype(dtype):
+    s = str(dtype).lower()
+    for key, val in (("float16", "float16"), ("half", "float16"), ("int8", "int8"),
+                     ("int32", "int32"), ("bool", "bool"), ("uint8", "uint8")):
+        if key in s:
+            return val
+    return "float32"
+
+
+class TRTSession:
+    """engine → 绑定 → H2D → 前向 → D2H → numpy 输出；属性/方法对齐 InferenceSession 的最小面。
+
+    input_name / input_dtype / input_shape / outputs_dtype 供调用方按输入元信息走同一套预处理；
+    run(None, {input_name: ndarray}) 与 ort 一致返回 list[np.ndarray]（顺序即 outputs)；forward()
+    是 run() 的单张量快捷方式（bench 计时用，同一份实现）。
+    """
+
+    def __init__(self, engine_path, out_names=None, dll_dir=None):
+        path = str(engine_path)
+        if not os.path.isabs(path):
+            path = os.path.join(ROOT, path)
+        if not os.path.isfile(path):
+            raise TRTEngineMissing("engine 不存在: %s（先跑 py/trt_build.py 构建）" % path)
+        self.engine_path = path
+        self.trt, self.dll = trt_import(dll_dir)
+        self.cuda = trt_load_cudart(self.dll["dir"])
+        self.logger = self.trt.Logger(self.trt.Logger.ERROR)
+        with open(path, "rb") as fh:
+            blob = fh.read()
+        self.engine_bytes = len(blob)
+        self.runtime = self.trt.Runtime(self.logger)
+        self.engine = self.runtime.deserialize_cuda_engine(blob)
+        if self.engine is None:
+            raise TRTEngineMissing("deserialize_cuda_engine 返回 None: %s" % path)
+        self.context = self.engine.create_execution_context()
+        self.io, self.by_name = [], {}
+        for name, shape, dt_str, is_in in _io_names(self.engine, self.trt):
+            dt = _np_dtype(dt_str)
+            count = 1
+            for d in shape:
+                count *= d
+            item = {"name": name, "shape": shape, "dtype": dt, "count": count,
+                    "nbytes": count * np.dtype(dt).itemsize, "isInput": is_in}
+            ptr = ctypes.c_void_p()
+            if self.cuda.cudaMalloc(ctypes.byref(ptr), ctypes.c_size_t(item["nbytes"])) != 0:
+                raise RuntimeError("cudaMalloc failed for " + name)
+            item["ptr"] = ptr
+            item["addr"] = int(ptr.value or 0)            # set_tensor_address 只收 SupportsInt
+            self.io.append(item)
+            self.by_name[name] = item
+        self.inp = [i for i in self.io if i["isInput"]][0]
+        self.input_name = self.inp["name"]
+        self.input_dtype = self.inp["dtype"]
+        self.input_shape = list(self.inp["shape"])
+        order = [n for n in (out_names or []) if n in self.by_name] or \
+                [i["name"] for i in self.io if not i["isInput"]]
+        self.outs = [self.by_name[n] for n in order]
+        self.output_names = [i["name"] for i in self.outs]
+        self.outputs_dtype = [i["dtype"] for i in self.outs]
+        self.outputs_shape = [list(i["shape"]) for i in self.outs]
+        self.version = self.trt.__version__
+        for item in self.io:
+            if hasattr(self.context, "set_tensor_address"):   # TRT 10+ tensor API
+                self.context.set_tensor_address(item["name"], item["addr"])
+                self.ctx_api = "set_tensor_address+execute_async_v3"
+            else:                                             # 老 binding API：execute_v2 收指针表
+                self.ctx_api = "execute_v2(pointers)"
+                break
+
+    def _chk(self, err, where):
+        if err != 0:
+            raise RuntimeError("%s failed: cudaError %d" % (where, err))
+
+    def _launch(self, stream):
+        """TRT 11 只留 execute_async_v3；老版本退 enqueue_v3 / execute_v2。"""
+        for fn in ("execute_async_v3", "enqueue_v3", "execute_v2"):
+            if not hasattr(self.context, fn):
+                continue
+            if fn == "execute_v2":
+                ok = getattr(self.context, fn)([i["ptr"] for i in self.io])
+            else:
+                ok = getattr(self.context, fn)(stream)
+            if not ok:
+                raise RuntimeError("%s returned false" % fn)
+            return fn
+        raise RuntimeError("no execute API on %s" % type(self.context).__name__)
+
+    def forward(self, tensor):
+        """单张量前向：H2D → execute → D2H → cudaDeviceSynchronize，返回本次输出列表。"""
+        host_in = np.ascontiguousarray(tensor, dtype=self.inp["dtype"])
+        if host_in.size != self.inp["count"]:
+            raise ValueError("输入尺寸不匹配：engine %s 期望 %d 个元素（shape %s），收到 %d（shape %s）"
+                             % (self.input_name, self.inp["count"], self.input_shape,
+                                host_in.size, list(host_in.shape)))
+        self._chk(self.cuda.cudaMemcpy(self.inp["ptr"],
+                                       host_in.ctypes.data_as(ctypes.c_void_p),
+                                       ctypes.c_size_t(host_in.nbytes), H2D), "cudaMemcpyH2D")
+        self.lastApi = self._launch(0)
+        outs = []
+        for item in self.outs:
+            host = np.empty(item["count"], dtype=item["dtype"])
+            self._chk(self.cuda.cudaMemcpy(host.ctypes.data_as(ctypes.c_void_p), item["ptr"],
+                                           ctypes.c_size_t(item["nbytes"]), D2H),
+                      "cudaMemcpyD2H")
+            outs.append(host.reshape(item["shape"]).astype(np.float32))
+        self._chk(self.cuda.cudaDeviceSynchronize(), "cudaDeviceSynchronize")   # 同步后停表
+        return outs
+
+    def run(self, output_names, feed):                     # noqa: ARG002 - 与 ort 签名对齐
+        """InferenceSession.run 的等价物：feed 只取第一个输入张量。"""
+        if not isinstance(feed, dict) or not feed:
+            raise ValueError("feed 必须是非空 dict({input_name: ndarray})")
+        return self.forward(next(iter(feed.values())))
+
+    def get_providers(self):
+        return ["TensorRTExecutionProvider"]
