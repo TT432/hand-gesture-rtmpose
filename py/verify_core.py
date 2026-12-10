@@ -233,10 +233,19 @@ def vc_run_match(cases):
     vc_feed(burst, action, 0)
     first = burst.match([template], "right", 1300)
     assert first is not None, "首次必须触发"
-    later = burst.match([template], "right", 1700)
-    assert later is None, "refractory 内必须不重复触发"
-    vc_feed(burst, action, 1350)
-    again = burst.match([template], "right", 1900)
+    assert burst.size == 40 - (first["end_index"] + 1), (
+        "命中后只保留 end_index+1 之后的帧：%d" % burst.size)
+    kept = burst.size
+    vc_feed(burst, action, 1350)                    # 截断后重新填满动作帧，避免空窗空转
+    assert burst.size == kept + 40, burst.size
+    probe = match.match_dtw_subsequence(
+        match.match_resample(template["sequence"], match.match_query_len(template)),
+        burst.frames, burst.band)
+    assert probe["score"] >= burst.min_score, "窗口内确实有超阈动作，refractory 是唯一否决原因"
+    later = burst.match([template], "right", 1500)  # 1300 + 200ms，仍在 refractory 内
+    assert later is None, "refractory 内必须不重复触发（窗口已有帧，非空转）"
+    assert burst.size == kept + 40, "refractory 拒绝时不得截断窗口：%d" % burst.size
+    again = burst.match([template], "right", 1900)  # 1300 + 600ms > refractory 500ms
     assert again is not None, "超过 refractory 后必须能再次触发"
     cases.append("match.refractory")
 

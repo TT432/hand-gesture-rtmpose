@@ -46,7 +46,7 @@ DEFAULT_CONFIG = {
     "kps_min_score": 0.35,
     "finger_kps_min": 0.35,
     "flip_tta": True,        # 离线图片模式：始终按这个来（默认开 TTA）
-    "flip_tta_video": True,  # 实时路径起始值；稳态 >40ms 会自动关掉（只留单次推理）
+    "flip_tta_video": True,  # 实时路径起始值；稳态检测 >30ms 会自动关掉（只留单次推理）
 }
 CAMERA_EXIT_CODE = 3
 CAMERA_OPEN_RETRY = 3
@@ -60,7 +60,7 @@ OFFLINE_FRAMES = 30
 OFFLINE_STEP_MS = 33
 PROBE_FRAMES_DEFAULT = 45
 PROBE_FRAMES_MAX = 300
-REALTIME_TTA_OFF_MS = 40.0   # 稳态帧耗时（检测+折叠）超过它就关 flip TTA
+REALTIME_TTA_OFF_MS = 30.0   # 稳态检测耗时 tDetect 超过它就关 flip TTA（CPU 带 TTA 约 25ms，不误触发）
 REALTIME_TTA_WARMUP = 8      # 前 8 帧含冷启/标定，不参与判定
 REALTIME_TTA_WINDOW = 10     # 稳态取最近 10 帧的中位数
 STEPS_MAX = 64               # 实时路径「检测耗时 tDetect」的定长历史（只喂 app_tta_guard）
@@ -223,9 +223,14 @@ class DemoApp:
     def add_template(self, name, label, frames, duration_ms):
         tpl = template_from(name, label, frames, duration_ms)
         self.templates.append(tpl)
+        try:
+            path = tpl_store.save(self.templates)
+        except OSError:
+            self.templates.pop()   # 落盘失败：撤掉刚 append 的那条，内存与磁盘保持一致
+            raise
         self.matcher.reset()
         self.last_match = None
-        return tpl_store.save(self.templates), tpl
+        return path, tpl
 
     def drop_last_template(self):
         if not self.templates:
@@ -571,9 +576,10 @@ def app_probe_labels(app, res, curls, folded):
 
 
 def app_tta_guard(app, steps_ms):
-    """实时路径：稳态（最近 10 帧中位数）检测耗时 tDetect > 40ms → 关 flip TTA（只留单次推理）。
+    """实时路径：稳态（最近 10 帧中位数）检测耗时 tDetect > 30ms → 关 flip TTA（只留单次推理）。
 
-    只吃 tDetect：flip TTA 改的正是检测耗时；折叠/DTW 匹配的耗时与本开关无关，混进来会误关。
+    口径只吃 tDetect：flip TTA 加倍的正是这一路检测耗时（单路 ≈12.8ms、带 TTA ≈25ms），
+    折叠 / DTW 匹配的耗时各自计时、与本开关无关，混进来会误关。
     """
     if not app.tracker.flip_tta or len(steps_ms) < REALTIME_TTA_WARMUP:
         return None
@@ -796,7 +802,7 @@ def app_rec_name_poll(app, pending, t_ms, name_q):
     try:
         path, tpl = app.add_template(name, pending["hand"], pending["frames"],
                                      pending["duration"])
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         app.matcher.reset()
         app.last_match = None
         print("模板未保存：%s（已跳过本次录制，程序继续）" % exc, flush=True)
@@ -898,6 +904,7 @@ def app_run_camera(app):
                         cap, index = new_cap, new_index
                         app.tracker.roi = None   # 旧设备的 ROI 坐标对新画面无意义
                         app.matcher.reset()      # 丢掉旧设备的帧窗口与不应期记录
+                        app.last_match = None    # 旧设备的匹配结果不能挂到新画面上
                         frames_at = []
                         fails = 0
     finally:
