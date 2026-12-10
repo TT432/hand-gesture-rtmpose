@@ -244,6 +244,40 @@ def sfm_plan_occlusion(base, blank):
             "frames": SFM_OCC_FRAMES, "frameW": w}
 
 
+def sfm_excess_hands(recs, want):
+    """单手用例里「多出来的那只手」的逐帧取证：两只手的 21 点包含度 / 两个 IoU / 去重判据 / 可信度。
+
+    这是「残余单帧假手」到底属于哪种成因的直接证据：既有 htt_conflict（bbox↔bbox、kpsBox↔kpsBox 两向）
+    在同一对框上的实际裁决与 21 点包含度都落在 pairs[] 里，红了不用再猜。
+    """
+    excess = []
+    for r in recs:
+        if r["handCount"] <= want:
+            continue
+        hs, (w, h) = r["handsFull"], r["imageSize"]
+        pairs = []
+        for i in range(len(hs)):
+            for j in range(i + 1, len(hs)):
+                ka = htt.htt_kps_bbox(hs[i]["kps21"], w, h)
+                kb = htt.htt_kps_bbox(hs[j]["kps21"], w, h)
+                pair = {"trackIds": [hs[i]["trackId"], hs[j]["trackId"]],
+                        "kpsScoreMean": [hs[i]["kpsScoreMean"], hs[j]["kpsScoreMean"]],
+                        "misses": [hs[i]["misses"], hs[j]["misses"]],
+                        "kpsCover": round(hd2.overlap_of(ka, kb), 4),
+                        "kpsIou": round(htt.htt_iou(ka, kb), 4),
+                        "bboxIou": round(htt.htt_iou(hs[i]["bbox"], hs[j]["bbox"]), 4),
+                        "bboxes": [hs[i]["bbox"], hs[j]["bbox"]], "kpsBoxes": [ka, kb]}
+                pair["conflict"] = (htt.htt_conflict(hs[i]["bbox"], hs[j]["bbox"])
+                                    or htt.htt_conflict(ka, kb) or htt.htt_conflict(kb, ka))
+                pairs.append(pair)
+        excess.append({"index": r["index"], "handCount": r["handCount"], "pairs": pairs,
+                       "detectRan": r.get("detectRan"), "detectWhy": r.get("detectWhy"),
+                       "trackStages": [[t.get("id"), t.get("stage"), t.get("misses"),
+                                        (t.get("dropReason") or "")[:80]]
+                                       for t in r["diagnostics"]["tracks"]]})
+    return excess
+
+
 def sfm_case(det, pose, thr, geom, plan, cond):
     """一条帧组在一档成像条件下跑完整跟踪器，返回逐帧统计（图像不进报告）。"""
     frames = [sfm_apply(im, cond) for im in plan["imgs"]]
@@ -290,6 +324,7 @@ def sfm_case(det, pose, thr, geom, plan, cond):
                       "tierNeed": (SFM_MIN_CLEAN if cond == "clean" else SFM_MIN_DEGRADED)[n30],
                       "taskLine": SFM_TASK_LINE_30}
     out.update({"got": got, "need": need, "pass": got >= need})
+    out["excessHands"] = sfm_excess_hands(run["recs"], 1 if plan["want"] == "one" else 2)
     return out
 
 
