@@ -2,7 +2,8 @@
 
 帧特征 = 21 点减腕、除以手掌尺度后的 63 维（x,y,z 顺序，与 src/core/landmarks.mjs 的
 toLocalCoords 同构）。模板可在窗口内任意起点、任意终点对齐，距离按查询帧数归一，
-score = clamp(1 - dist / 0.42, 0, 1)；同一模板在 refractory_ms 内只触发一次。
+score = clamp(1 - dist / 0.42, 0, 1)；同一模板在 refractory_ms 内只触发一次；
+命中后已匹配的那段轨迹移出窗口（开口端 DTW 否则会在 3s 窗内反复命中同一段）。
 """
 import math
 import random
@@ -229,8 +230,24 @@ class RollingMatcher:
             del self.times[:drop]
         return len(self.frames)
 
+    def truncate(self, end_index):
+        """把 [0, end_index] 这段已匹配轨迹移出窗口；返回剩余帧数。"""
+        cut = int(end_index) + 1
+        if cut <= 0:
+            return len(self.frames)
+        if cut > len(self.frames):
+            cut = len(self.frames)
+        del self.frames[:cut]
+        del self.times[:cut]
+        return len(self.frames)
+
     def match(self, templates, handedness, t_ms=None):
-        """同手性模板里取分最高者；低于 min_score 或处于 refractory 内返回 None。"""
+        """同手性模板里取分最高者；低于 min_score 返回 None。
+
+        候选按模板逐个过滤：处于 refractory 内的模板先剔除、不参与 best 比较，所以一个模板
+        刚触发不会连带挡掉其它模板；只有真正命中（score >= min_score）的模板才更新自己的
+        refractory 时间戳，并把已匹配轨迹截断出窗口（frames/times = [end_index+1:]）。
+        """
         now = t_ms if isinstance(t_ms, (int, float)) else (self.times[-1] if self.times else 0)
         self.trim(now)
         self.last_score = 0.0
@@ -239,6 +256,7 @@ class RollingMatcher:
             return None
         if not templates or len(self.frames) < 2:
             return None
+        now_f = float(now)
         best = None
         best_template = None
         best_key = ""
@@ -246,6 +264,9 @@ class RollingMatcher:
         for index, template in enumerate(templates):
             if not isinstance(template, dict) or template.get("handedness") != handedness:
                 continue
+            key = match_template_key(template, index)
+            if now_f - self.last_at.get(key, -float("inf")) < self.refractory_ms:
+                continue   # 该模板还在不应期：剔除候选，但不影响其它模板
             try:
                 query = match_resample(template.get("sequence") or [], match_query_len(template))
             except (ValueError, TypeError):
@@ -253,21 +274,20 @@ class RollingMatcher:
             hit = match_dtw_subsequence(query, self.frames, self.band)
             if hit["end_index"] < 0:
                 continue
+            if hit["score"] > self.last_score:
+                self.last_score = float(hit["score"])
+                self.last_distance = float(hit["distance"])
             if best is None or hit["score"] > best["score"]:
                 best = hit
                 best_template = template
-                best_key = match_template_key(template, index)
+                best_key = key
                 best_index = index
         if best is None:
             return None
-        self.last_score = float(best["score"])
-        self.last_distance = float(best["distance"])
         if not (best["score"] >= self.min_score):
             return None
-        last = self.last_at.get(best_key, -float("inf"))
-        if float(now) - last < self.refractory_ms:
-            return None
-        self.last_at[best_key] = float(now)
+        self.last_at[best_key] = now_f
+        self.truncate(best["end_index"])
         return {
             "template": best_template,
             "template_index": best_index,

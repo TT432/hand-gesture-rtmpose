@@ -3,6 +3,7 @@
 每帧：HandTracker 检测 → handedness 手性 → FoldClassifier 五指折叠 →
 63 维特征压入 RollingMatcher → 同手性模板匹配。异常写 stderr 并非 0 退出。
 """
+import collections
 import json
 import os
 import statistics
@@ -60,6 +61,8 @@ PROBE_FRAMES_MAX = 300
 REALTIME_TTA_OFF_MS = 40.0   # 稳态帧耗时（检测+折叠）超过它就关 flip TTA
 REALTIME_TTA_WARMUP = 8      # 前 8 帧含冷启/标定，不参与判定
 REALTIME_TTA_WINDOW = 10     # 稳态取最近 10 帧的中位数
+STEPS_MAX = 64               # 实时路径「检测+折叠」耗时的定长历史（只喂 app_tta_guard）
+RECORD_HANDEDNESS_HINT = "手性未定，请手掌朝向摄像头后再按 R"
 PROBE_SHOT = "_shots/camera-probe.png"
 PROBE_SHOTS = ("_shots/selfprobe-0.png", "_shots/selfprobe-1.png", "_shots/selfprobe-2.png")
 PROBE_LOG = "_shots/selfprobe.log"
@@ -544,7 +547,7 @@ def app_tta_guard(app, steps_ms):
     """实时路径：稳态（最近 10 帧中位数）帧耗时 > 40ms → 关 flip TTA（只留单次推理）。"""
     if not app.tracker.flip_tta or len(steps_ms) < REALTIME_TTA_WARMUP:
         return None
-    med = statistics.median(steps_ms[-REALTIME_TTA_WINDOW:])
+    med = statistics.median(list(steps_ms)[-REALTIME_TTA_WINDOW:])
     if med <= REALTIME_TTA_OFF_MS:
         return None
     app.tracker.flip_tta = False
@@ -689,6 +692,42 @@ def app_run_camera_probe(app):
     return summary
 
 
+def app_record_start(rec, res, t_ms, cfg):
+    """R 键入口：手性必须判定为 left/right 才开录，否则打一行提示并拒绝（不抛错、不退出）。"""
+    hand = res.get("handedness")
+    if res.get("kps") is None or hand not in ("left", "right"):
+        print(RECORD_HANDEDNESS_HINT, flush=True)
+        return False
+    rec.update({"active": True, "hand": hand, "frames": [],
+                "until": t_ms + float(cfg["record_seconds"]) * 1000.0})
+    return True
+
+
+def app_record_finish(app, rec, cfg):
+    """录制到点：读名字 → 写模板；模板写入异常只提示一句，程序继续跑。"""
+    rec["active"] = False
+    frames, hand = rec["frames"], rec["hand"]
+    rec["frames"] = []
+    if not frames:
+        print("录制失败：无有效帧", file=sys.stderr, flush=True)
+        return None
+    try:
+        name = input("模板名字: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        name = ""
+    if not name:
+        print("已取消录制", flush=True)
+        return None
+    duration = int(round(float(cfg["record_seconds"]) * 1000))
+    try:
+        path, tpl = app.add_template(name, hand, frames, duration)
+    except ValueError as exc:
+        print("模板未保存：%s（已跳过本次录制，程序继续）" % exc, flush=True)
+        return None
+    print("已保存模板 %s → %s" % (tpl["name"], path), flush=True)
+    return tpl
+
+
 def app_run_camera(app):
     import cv2
 
@@ -698,8 +737,9 @@ def app_run_camera(app):
     rec = {"active": False, "until": 0.0, "frames": [], "hand": None}
     t0 = time.perf_counter()
     frames_at = []
-    steps = []   # 每帧「检测+折叠」耗时，给 app_tta_guard 判稳态
+    steps = collections.deque(maxlen=STEPS_MAX)   # 每帧「检测+折叠」耗时，给 app_tta_guard 判稳态
     fails = 0
+    title_index = None   # 窗口标题只在摄像头 index 变化时设置一次
     try:
         while True:
             ok, frame = cap.read()
@@ -724,22 +764,7 @@ def app_run_camera(app):
                 if res["kps"] is not None and res["handedness"] == rec["hand"]:
                     rec["frames"].append(frame_feature(res["kps"]))
                 if t_ms >= rec["until"]:
-                    rec["active"] = False
-                    if not rec["frames"]:
-                        print("录制失败：无有效帧", file=sys.stderr, flush=True)
-                    else:
-                        name = ""
-                        try:
-                            name = input("模板名字: ").strip()
-                        except (EOFError, KeyboardInterrupt):
-                            name = ""
-                        if name:
-                            duration = int(round(float(cfg["record_seconds"]) * 1000))
-                            path, tpl = app.add_template(name, rec["hand"], rec["frames"], duration)
-                            print("已保存模板 %s → %s" % (tpl["name"], path), flush=True)
-                        else:
-                            print("已取消录制", flush=True)
-                    rec["frames"] = []
+                    app_record_finish(app, rec, cfg)
 
             if show:
                 zh = {"left": "左手", "right": "右手"}.get(res["handedness"], "未知")
@@ -750,13 +775,14 @@ def app_run_camera(app):
                         if rec["active"] else ""}
                 app_draw(frame, res, info)
                 cv2.imshow(WINDOW_TITLE, frame)
-                app_window_title_set(cv2, index)
+                if index != title_index:
+                    app_window_title_set(cv2, index)
+                    title_index = index
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), ord("Q"), 27):
                     break
-                if key in (ord("r"), ord("R")) and not rec["active"] and res["kps"] is not None:
-                    rec.update({"active": True, "hand": res["handedness"], "frames": [],
-                                "until": t_ms + float(cfg["record_seconds"]) * 1000.0})
+                if key in (ord("r"), ord("R")) and not rec["active"]:
+                    app_record_start(rec, res, t_ms, cfg)
                 if key in (ord("d"), ord("D")):
                     gone = app.drop_last_template()
                     print("已删除模板 %s" % (gone["name"] if gone else "（无）"), flush=True)
@@ -765,6 +791,8 @@ def app_run_camera(app):
                     if new_cap is not None:   # 切换失败则保留原摄像头
                         cap.release()
                         cap, index = new_cap, new_index
+                        app.tracker.roi = None   # 旧设备的 ROI 坐标对新画面无意义
+                        app.matcher.reset()      # 丢掉旧设备的帧窗口与不应期记录
                         frames_at = []
                         fails = 0
     finally:
