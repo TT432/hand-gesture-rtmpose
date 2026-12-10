@@ -27,11 +27,12 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    廉价几何预筛（面积占比 0.0008~max_area_ratio、宽高比 0.35~2.5；面积与最长边两条**同时**越界才拒——
    真机复跑里 maxSide 35~52px（短边 720 的 4.9%~7.2%）被旧的单条 8% 判据拒了 60+ 次，而面积占比是正常
    量级；两条判据各自的命中次数分别记在 pregate.side / pregate.area）的候选才送 pose；按**面积降序**
-   （真手更像大框，不是按分数）只验前 CAND_VERIFY_MAX(4) 个；全帧 pose 次数上限 POSE_CAP_FRAME(4)
-   （= 2 个 track + 2 个救援/新候选；含跟踪用掉的）。重叠候选（同手重复框）不再在送 pose 前就按面积
-   丢掉：同簇候选簇头先验、簇头没过闸门才补验同簇其余候选（见 ④），只留「近重复框」按 IoU ≥
-   IOU_PREDEDUPE(0.5) 在验证前抑制（真机「同手重复框」52 次说明旧版去重发生在 pose 之后，预算全烧在
-   重复框上）。
+   （真手更像大框，不是按分数）验前 CAND_VERIFY_MAX(12) 个，先验到的先过闸门；全帧 pose 次数上限
+   POSE_CAP_FRAME(8)（含跟踪用掉的，防病态帧、不为截断真手）。上一版是 4/4，真机连续两次 0/50、0/51：
+   drop_reasons 里「验证队列第 4 名之后」154/223 次、「pose 上限 4 触顶」31/33 次 —— 候选被预算饿死，
+   已撤销回 8/12（= 2 个 track + 6 个救援/新候选的验证预算）。
+   重叠候选（同手重复框）不在送 pose 前按面积裁决，只留「近重复框」按 IoU ≥ IOU_PREDEDUPE(0.5) 在验证前
+   抑制（真机「同手重复框」52 次说明旧版去重发生在 pose 之后，预算全烧在重复框上）。
    候选裁剪外扩用 CAND_PAD(1.6) 而不是跟踪的 TRACK_PAD(1.25)：真机
    detected_but_pose_gate 9 次的候选大多是小框，1.25 倍只留极窄上下文、pose 容易掉分；每个没过闸门的
    候选都把「bbox 面积 / 宽高比 / 裁剪后再检测的 kpsScoreMean / cropRect」记进 diagnostics.poseGate。
@@ -43,10 +44,9 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    b 都过 → kpsScoreMean 高者；c 都未过 → det_score 高者；d 仍相同才比面积。旧口径（只看面积）在低照度
    下会把「分数极低的伪大框」留下、把被它整个包住的真手丢掉（伪框自己过不了闸门，真手连 pose 都没做过）
    ——那是规则缺陷，不是参数问题。
-   顺序也改了：重叠候选先划簇（htt_dedupe_clusters），每簇**簇头（面积最大的那个）先验**，簇头没过闸门
-   = 「伪大框吞真手」的签名，这时才把同簇其余候选（按「更像手、更小」排序）补验一次，验完再按上面的
-   可信度裁决（预算不足时拿到机会的是更像真手的那个）。**接受后**再裁决一次（健康 track + 新接受的候选
-   一起过 htt_dedupe_claims），track 表在本帧更新后再裁决一次（防历史重复 track 持续占槽位）。
+   顺序也改了：**不再**做「簇头优先」的送验队列（那是饥饿改动的另一半，budget 被伪大框吃掉、真手连 pose
+   都没机会），重叠候选一律按面积降序送验，验完再按上面的可信度裁决。**接受后**再裁决一次（健康 track +
+   新接受的候选一起过 htt_dedupe_claims），track 表在本帧更新后再裁决一次（防历史重复 track 持续占槽位）。
    诊断：每个被丢弃的候选带 dedupe_keep_reason（gate/score/det/area）与 dedupe_lost_hand_risk
    （被丢的那个其实过了闸门时计数）；计数桶在 diagnostics.dedupe 与输出 JSON 的 dedupe 段。
    新建 track 的条件是「通过 21 点闸门」（不额外要求高分数），spawn_attempt/spawn_ok/
@@ -178,13 +178,14 @@ BBOX_SMOOTH = 0.5
 # 掉到 0.1433 并逐帧恶化；冻结后 ROI 停在最后一次高置信观测上，手不再丢。False 只用于 A/B 对照。
 KEEP_PRIOR_ON_LOW_CONF = True
 MAX_TRACKS = 2
-# 全帧 pose 总次数上限（含跟踪用掉的）：4 = 2 个 track + 2 个救援/新候选。旧值 8 在真机 51 帧里触顶
-# 23 次（pose_ms 15.5、total 26.6ms），预算吃掉真手的验证机会；超出的候选只记录不验证。
-POSE_CAP_FRAME = 4
+# 全帧 pose 总次数上限（含跟踪用掉的）：8 = 2 个 track + 6 个救援/新候选。4 是饥饿改动的产物：真机连续
+# 两次 0/50、0/51，drop_reasons 里「全帧 pose 上限 4 触顶」31/33 次——预算小到候选根本没机会过闸门。
+# 8 只在病态帧触顶；超出的候选只记录不验证。
+POSE_CAP_FRAME = 8
 # 送 pose **之前**的框级去重：与已占位/已接受框 IoU ≥ 0.5 的候选直接丢，不再白烧一次前向。
 # 真机「同手重复框」52 次说明旧版去重发生在 pose 之后（dedupe_post/dedupe_track），预算全花在重复框上。
 IOU_PREDEDUPE = 0.5
-CAND_VERIFY_MAX = 4             # 面积降序只验前 4 个候选（= POSE_CAP_FRAME，多验也是被 cap 挡掉）
+CAND_VERIFY_MAX = 12            # 面积降序验前 12 个候选（足够覆盖一帧的全部候选，4 会把真手饿死）
 DET_PERIOD = 15                 # 距上次检测 ≥ 15 帧强制触发一次
 # 补缺那只手的冷却：有效 track < 2 时最多每 DET_COOLDOWN 帧试一次检测。没有冷却的话单手场景每帧都跑
 # 检测器（旧版 track_frames=0）；冷却太大会让第二只手出现后迟迟抓不到（验收要求 5 帧内捕获）。
@@ -211,9 +212,6 @@ CONTAIN_DEDUPE = 0.80           # 交集 / 小框面积 ≥ 0.80（小框被大�
 # 少了这一档，新候选会靠单帧 kpsScoreMean 顶掉正在跟的手（实测：伪造第二只手 4~7 帧 + 真手 ROI 被顶歪
 # 后连丢 3 帧，fast60 clean 60/60 → 56/60、握拳 clean 4/5 → 1/5）。
 DEDUPE_CRED_TRACK, DEDUPE_CRED_GATE, DEDUPE_CRED_UNGATED, DEDUPE_CRED_UNVERIFIED = 3, 2, 1, 0
-# 「更像手」的几何口径（只在预算分配 / 几何代理裁决时用）：长宽比落在区间内、面积不过大（小者优先）。
-DEDUPE_HAND_ASPECT = (0.4, 2.5)
-DEDUPE_VERIFY_PER_CLUSTER = 2   # 同一重叠簇最多送 2 个候选去 pose（够裁决即可，再多是白烧前向）
 # 廉价几何预筛：宽高比。设计值 0.4~2.5；下限放到 0.35 是因为 canonic 单手 fixture
 # py/fixtures/hand.png 里那只竖直手的检测框实测 207x522 px（aspect 0.3961，见
 # .dev/hand_track_two_report.json 里该用例的 pregate 丢弃记录），卡 0.4 会把真手挡在 pose 之前。
@@ -615,21 +613,11 @@ def htt_dedupe_pick(a, b, key="bbox"):
     return (a, b, reason) if ka >= kb else (b, a, reason)
 
 
-def htt_handlike_key(item, key="bbox"):
-    """「更像手」的排队键（越小越先拿到 pose）：长宽比先落在 DEDUPE_HAND_ASPECT 内，再比面积（小者优先）。
-
-    只决定**预算不足时谁先验**，不决定去留（去留由 htt_dedupe_pick 按可信度裁决）。低照度下伪框常是
-    「把真手整个包住的大框」：按面积排队会让它先烧掉预算，真手连 pose 的机会都没有。
-    """
-    b = item[key]
-    bw, bh = max(1e-6, b[2] - b[0]), max(1e-6, b[3] - b[1])
-    asp = bw / bh
-    return (0 if DEDUPE_HAND_ASPECT[0] <= asp <= DEDUPE_HAND_ASPECT[1] else 1,
-            round(hd2.box_area(b), 3))
-
-
 def htt_dedupe_clusters(items, key="bbox"):
-    """按「同手重复框」判据把候选划簇（同簇 = 同一只手的不同候选），返回 [[item, ...], ...]。"""
+    """按「同手重复框」判据把候选划簇（同簇 = 同一只手的不同候选），返回 [[item, ...], ...]。
+
+    只用于诊断计数（dedupeClusters），**不参与送验排队**：簇头优先曾让预算全花在伪大框上（见 POSE_CAP_FRAME）。
+    """
     clusters = []
     for it in items:
         for cl in clusters:
@@ -639,25 +627,6 @@ def htt_dedupe_clusters(items, key="bbox"):
         else:
             clusters.append([it])
     return clusters
-
-
-def htt_verify_queue(clusters, key="bbox"):
-    """送 pose 的候选队列（每簇头一个，簇头 = 簇内面积最大的那个；簇间按面积降序，旧语义不变）。
-
-    队列分两段：①每个簇的簇头 ②其余成员（簇内「更像手、更小」的排在前面）。簇头先验，保证每只手都有
-    机会过 pose；簇内其余成员只在两种情况下才动手：簇头**没过闸门**（= 「伪大框吞掉真手」的签名，见
-    _full_detect 的补验）或预算尚有富余。
-    """
-    head, tail = [], []
-    for cl in sorted(clusters, key=lambda c: -max(hd2.box_area(m[key]) for m in c)):
-        members = sorted(cl, key=lambda x: -hd2.box_area(x[key]))
-        members[0]["dedupeHead"] = True
-        head.append(members[0])
-        rest = sorted(members[1:], key=lambda x: htt_handlike_key(x, key))
-        for m in rest:
-            m["dedupeHead"] = False
-        tail.extend(rest)
-    return head + tail
 
 
 def htt_dedupe(items, key="bbox"):
@@ -1205,7 +1174,7 @@ class HttTracker:
 
     def _full_detect(self, img, poses):
         """跑一次整帧检测：候选 → 分数/几何预筛 → 同手去重（接受前）→ IoU 关联 →
-        面积降序验前 CAND_VERIFY_MAX(4) 个（送 pose 前再按 IoU 0.5 去一次重）→ 同手去重（接受后）→ 建 track。"""
+        面积降序验前 CAND_VERIFY_MAX(12) 个（送 pose 前再按 IoU 0.5 去一次重）→ 同手去重（接受后）→ 建 track。"""
         h, w = img.shape[:2]
         valid = [t for t in self.tracks if t["hits"] > 0 and t["misses"] < MISS_DETECT]
         thr = FULL_SCORE_THR if len(valid) >= MAX_TRACKS else SPAWN_SCORE_THR
@@ -1236,13 +1205,12 @@ class HttTracker:
         for key in ("side", "area", "aspect", "bothRejected", "scored"):
             self.counters["pregate"][key] = self.counters["pregate"].get(key, 0) + pre[key]
         self.counters["spawnAttempt"] += len(pool)
-        # 接受前的同手重复框：**不再**只留面积大的（低照度下伪大框会把被它包住的真手整个吃掉），改为
-        # 划簇 + 排队——同簇候选各自过 pose（预算允许时），验完再按可信度裁决（htt_dedupe_pick）。
+        # 接受前的同手重复框：**不再**只留面积大的（低照度下伪大框会把被它包住的真手整个吃掉）。划簇只留作
+        # 诊断计数，**不参与送验排队**（簇头优先是饥饿改动的另一半，已撤销）。
         clusters = htt_dedupe_clusters(pool)
         for cid, cl in enumerate(clusters):
             for m in cl:
                 m["dedupeCluster"] = cid
-                m["dedupeSiblings"] = [x for x in cl if x is not m]
         self.counters["dedupeClusters"] = self.counters.get("dedupeClusters", 0) + len(clusters)
         fresh, linked = [], 0
         # 关联顺序按面积降序：丢失中的 track 会被「第一个 IoU 命中的候选」重新锚定，先匹配大框才是真手的
@@ -1280,13 +1248,10 @@ class HttTracker:
                 linked += 1
                 continue
             fresh.append(c)
-        # 排队：每簇先出簇头（= 簇内面积最大的那个，簇间按面积降序，旧语义不变），簇内其余成员排在
-        # 所有簇头之后——预算不足时是簇头拿到 pose，而不是同手的碎框。
-        by_cluster = {}
-        for c in fresh:
-            by_cluster.setdefault(c.get("dedupeCluster"), []).append(c)
-        fresh = htt_verify_queue([by_cluster[k] for k in sorted(by_cluster,
-                                                                key=lambda k: (k is None, k))])
+        # 送验顺序：按**面积降序**（真手更像大框，不是按分数），**不做**簇头优先——簇头优先 + 只验前 4 个
+        # 是真机连续两次 0/50、0/51 的直接原因（验证预算被伪大框吃掉，真手连 pose 都没机会）。同手裁决一律
+        # 放在验证之后（htt_dedupe_claims / taken 冲突检查）。
+        fresh.sort(key=lambda c: -hd2.box_area(c["bbox"]))
         stats = {"rows": meta["rows"], "scoreMax": meta["scoreMax"], "det_ms": meta["det_ms"],
                  "scoreThr": thr, "pool": len(pool), "linked": linked, "fresh": len(fresh),
                  "verified": 0, "spawned": 0, "dedupePre": 0, "dedupePost": 0, "dedupePrePose": 0,
@@ -1297,7 +1262,7 @@ class HttTracker:
                  "pregate": pre, "poseGate": []}
         for c in fresh[CAND_VERIFY_MAX:]:
             c["stage"] = "area_trunc"
-            c["dropReason"] = ("验证队列第 %d 名之后（只验前 %d 个；簇头优先，保证每只手都有机会）"
+            c["dropReason"] = ("面积降序第 %d 名之后（只验前 %d 个）"
                                % (CAND_VERIFY_MAX, CAND_VERIFY_MAX))
         accepted = []
         evicted = []
@@ -1308,47 +1273,29 @@ class HttTracker:
                   {"_cred": htt_track_cred(t), "trackId": t["id"]})
                  for t in self.tracks if t["misses"] == 0]
         n_pre = 0
-        verified_clusters = {}
-        work = list(fresh[:CAND_VERIFY_MAX])
-        pos = 0
-        while pos < len(work):
-            c = work[pos]
-            pos += 1
-            if c.get("stage"):
-                continue
+        verified_all = []
+        for c in fresh[:CAND_VERIFY_MAX]:
             if poses >= POSE_CAP_FRAME:
                 c["stage"], c["dropReason"] = "pose_cap", "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME
                 stats["capDropped"].append(round(float(c["score"]), 4))
                 self._reject("pose_cap", rej)
                 continue
-            cid = c.get("dedupeCluster")
-            done = verified_clusters.get(cid) or []
-            # 同簇「近重复框」（bbox IoU ≥ IOU_PREDEDUPE，同一块图像区域的两次检测）：验两个等于白烧一次
-            # 前向且无可裁决信息，留簇内已验过的那个。
-            near = next((h for h in done if htt_iou(c["bbox"], h["bbox"]) >= IOU_PREDEDUPE), None)
+            # 送 pose 前的同手预抑制：与本帧**已经验过的任意候选**判为同一只手（htt_conflict 口径：IoU ≥
+            # IOU_DEDUPE(0.30) 或小框被大框包含 ≥ CONTAIN_DEDUPE(0.80)，双向）就不再花第二次前向——同一块
+            # 图像区域/同一只手的第二次检测变不出新信息，只会把预算从别的候选那里抢走。这不砍预算：任意候选
+            # 的第一张总是会被验证。旧口径只在「同一簇且 IoU ≥ 0.5」时抑制，跨簇的同手框会各验一次；预算从
+            # 4/4 恢复成 8/12 后它们还会各 spawn 一次 → 单手序列出假手（fast100 clean 曾掉到 53/60）。
+            near = next((h for h in verified_all if htt_conflict(c["bbox"], h["bbox"])), None)
             if near is not None:
                 c["stage"] = "dedupe_pre_pose"
                 c["dedupe_keep_reason"] = "area"
                 self._keep_reason("area", stats)
-                c["dropReason"] = ("送 pose 前同手近重复框：bbox IoU %.3f ≥ %.2f（同一块图像区域，"
-                                   "保留已验框 %s）" % (htt_iou(c["bbox"], near["bbox"]), IOU_PREDEDUPE,
-                                                       [round(float(v), 1) for v in near["bbox"]]))
+                c["dropReason"] = ("送 pose 前同手重复框：%s（本帧已验同手候选 %s，同手框不再重验）"
+                                   % (htt_conflict(c["bbox"], near["bbox"]),
+                                      [round(float(v), 1) for v in near["bbox"]]))
                 self._reject("dedupe_pre_pose", rej)
                 n_pre += 1
                 continue
-            # 同簇非簇头成员：簇头**已过闸门**时它就是同一只手的重复框，不再花一次前向；簇头没过闸门时
-            # 才把它当「可能被伪大框包住的真手」补验（本轮修复的核心路径，见下方 failed 分支）。
-            if not c.get("dedupeHead") and done:
-                head = done[0]
-                if (head.get("verified") or {}).get("accepted"):
-                    c["stage"] = "dedupe_pre_pose"
-                    c["dedupe_keep_reason"] = "gate"
-                    self._keep_reason("gate", stats)
-                    c["dropReason"] = ("同簇簇头已过闸门（kpsScoreMean %.4f），同手重复框不再验"
-                                       % float(head["verified"]["kpsScoreMean"]))
-                    self._reject("dedupe_pre_pose", rej)
-                    n_pre += 1
-                    continue
             # 已确认的占位（健康 track）同样先比一次 IoU：重复框在验证前就被挡掉。
             dup_taken = next((e[0] for e in taken
                               if htt_iou(c["bbox"], e[0]) >= IOU_PREDEDUPE), None)
@@ -1389,7 +1336,7 @@ class HttTracker:
                                   "candAspect": round((c["bbox"][2] - c["bbox"][0])
                                                       / max(1e-9, c["bbox"][3] - c["bbox"][1]), 3),
                                   "areaOverFrame": rec["areaOverFrame"]})
-            verified_clusters.setdefault(cid, []).append(c)     # 同簇后续成员据此判「近重复」与可信度
+            verified_all.append(c)      # 后续候选据此判「同手重复框」，不再重复花前向
             if rec["accepted"]:
                 c["stage"], c["dropReason"] = "verified", None
                 accepted.append((c, rec))
@@ -1413,16 +1360,6 @@ class HttTracker:
                      "kpsMeanMin": rec.get("kpsMeanMin"),
                      "dropReason": (rec["dropReason"] or "")[:140]})
                 self.counters["poseGateCands"] += 1
-                # 簇头没过闸门 = 「伪大框吞掉真手」的签名（低照度下伪框把真手整个包住，自己过不了闸门）：
-                # 这时才给同簇里满足该签名的候选补一次 pose 机会（簇内最多 DEDUPE_VERIFY_PER_CLUSTER 次），
-                # 补验的票**排在所有簇头之后**（append 到队尾）——第二只真手的簇头不会被它挤掉预算。
-                if len(done) < DEDUPE_VERIFY_PER_CLUSTER:
-                    rest = [m for m in (c.get("dedupeSiblings") or [])
-                            if (m.get("stage") is None or m.get("stage") == "area_trunc")]
-                    if rest and poses < POSE_CAP_FRAME:
-                        sib = min(rest, key=lambda x: htt_handlike_key(x))
-                        sib["stage"], sib["dropReason"] = None, None   # 从 area_trunc 里捞回来补验
-                        work.append(sib)
         # 接受后再裁决一次：本帧所有「已过闸门的占位」（健康 track + 刚接受的候选）一起过一遍，同手重复框
         # 按可信度留一个（都过了闸门 → 比 kpsScoreMean，见 htt_dedupe_pick），不再只看面积。
         # 判据连 21 点包围盒一起看：同一只手会同时出「紧手框」和「手+手臂的大框」，两者 bbox IoU 只有
