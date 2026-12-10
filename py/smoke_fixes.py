@@ -25,6 +25,12 @@ c4 输出顺序：TRTSession.run(output_names) 按请求顺序返回、未知名
 c5 手性分数门槛（v1.1 统计口径）：5 点全压 0.10 → unknown/conf 0.0 且原因写明均值判据；3 点压 0.08
    （均值仍达标、点数不达标）→ unknown 且原因写明点数判据；参数放行后可恢复；夹具单帧与纯几何逐字段一致。
 c6 手性时序票决语义（纯函数）：多数票口径、新建 track 首帧直接采用、连续 7 帧无多数才 unknown。
+d1 去重吞手（T1）：低照度伪大框（100% 包含真手、pose 被闸门拒）+ 内部真手小框（pose 过闸门）→ 真手必须
+   进 pose 并 spawn，不得落入 dedupe_pre_pose；失败候选只吸收 IoU ≥0.70 且尺寸相近的完全重合框。
+d2 跨手误锚（T2）：Track A 丢失（misses=2）、Track B 健康且在 A 的 3.0× 救援窗内 → 救援候选走
+   dedupe_reloc 跳过、A 不被锚到 B、当帧 handCount=1；检测之后的补跑去重同帧摘掉重合 track。
+d3 KF 正值保护（T3）：h=100、vheight=-15 连续外推 30 次 → height/aspect 保持正值、bbox 不退化。
+d4 去重传递性（T4）：C 同时与 A、B 冲突且最可信 → kept 只留 C，任意两项无 htt_conflict。
 临时目录落 .dev/smoke_fixes/（不入库），跑完删除；不碰 py/models、py/engines、py/config.json。
 """
 import json
@@ -650,6 +656,256 @@ def sfx_boxes(det, img):
     return boxes
 
 
+# —— T1/T2 需要的合成 21 点（纯离线，不用引擎/不用摄像头） ——
+# 21 点骨架按 unit 方框给出：index0 手腕、1~4 拇指、5~8 食指、9~12 中指、13~16 无名指、17~20 小指。
+# 分数统一给 0.92（> GATE_WEAK_GEO_SCORE 0.45 → 弱证据分支不参与否决），所以闸门只剩三条硬条件。
+SFX_HAND_UNIT = [(0.50, 0.90),
+                 (0.25, 0.75), (0.20, 0.62), (0.18, 0.50), (0.16, 0.40),
+                 (0.40, 0.55), (0.38, 0.40), (0.37, 0.28), (0.36, 0.18),
+                 (0.50, 0.52), (0.50, 0.35), (0.50, 0.22), (0.50, 0.10),
+                 (0.60, 0.55), (0.62, 0.40), (0.63, 0.28), (0.64, 0.18),
+                 (0.72, 0.60), (0.76, 0.50), (0.78, 0.40), (0.80, 0.30)]
+
+
+def sfx_synth_kps(span_x, span_y, off_x, off_y, score=0.92):
+    """把骨架铺进 span/off 描述的区域：x = off_x + u·span_x，y = off_y + v·span_y。"""
+    return [[round(off_x + u * span_x, 2), round(off_y + v * span_y, 2), score]
+            for u, v in SFX_HAND_UNIT]
+
+
+def sfx_box_kps(box, score=0.92):
+    """铺在给定原图 bbox 内的 21 点（手工构造 track 的 kps21 用）。"""
+    x0, y0, x1, y1 = [float(v) for v in box]
+    return sfx_synth_kps((x1 - x0) * 0.70, (y1 - y0) * 0.80, x0 + (x1 - x0) * 0.15,
+                         y0 + (y1 - y0) * 0.10, score)
+
+
+class SfxSynthPose:
+    """假 pose：完全按 crop 边长决定结论（fail(side) 为真 → 全零低分，闸门必拒；否则给合成手）。
+
+    crop 边长 = max(bw,bh)×pad，因此「伪大框 / 真手小框 / 丢失期 ROI」可以在离线用例里被确定性地分开。
+    """
+
+    def __init__(self, fail=None, score=0.92):
+        self.fail, self.score, self.calls = (fail or (lambda side: False)), score, []
+
+    def infer(self, crop):
+        side = int(crop.shape[0])
+        self.calls.append(side)
+        if self.fail(side):
+            kps = np.zeros((21, 3), np.float32)
+            kps[:, 2] = 0.02                             # kpsScoreMean 0.02 < 0.30 → 硬条件必拒
+            return kps
+        return np.array(sfx_synth_kps(side * 0.70, side * 0.80, side * 0.15, side * 0.10,
+                                      self.score), np.float32)
+
+
+class SfxTagStubDet:
+    """按 window 标签返回候选的假检测器（局部窗要返回**裁剪坐标**，全帧窗返回原图坐标）。"""
+
+    backend, error = "stub", None
+
+    def __init__(self, fn):
+        self.fn = fn
+
+    def detect(self, img, tag="full"):
+        cands = [dict(c, window=tag, clipped=[], aboveThr=True, dropReason=None) for c in self.fn(tag)]
+        return cands, {"window": tag, "det_ms": 0.0, "rows": len(cands), "aboveThr": len(cands),
+                       "cands": list(cands), "scoreMax": cands[0]["score"] if cands else 0.0,
+                       "scale": 1.0, "pad": [0, 0]}
+
+
+def sfx_manual_track(tid, box, hits, misses, votes):
+    """手工构造一条 track（kps21 铺满 box，KF 用 box initiate）。"""
+    tr = {"id": tid, "bbox": [float(v) for v in box], "hits": hits, "misses": misses,
+          "kps21": sfx_box_kps(box), "kpsStrong": 21, "kpsScoreMean": 0.92, "kpsMin": 0.92,
+          "handedness": {"label": "left", "confidence": 1.0}, "source": "detect",
+          "detScore": 0.80, "pose_ms": 1.0, "bornAt": 0, "votes": list(votes)}
+    tr["kfMean"], tr["kfCov"] = htt.htt_kf_initiate(htt.htt_kf_measure(tr["bbox"]))
+    tr["kfPrior"] = list(tr["bbox"])
+    return tr
+
+
+def sfx_case_t1_prepose(thr, geom):
+    """T1：伪大框（100% 包含真手、pose 被闸门拒）+ 内部真手小框（pose 过闸门）→ 真手必须进 pose 并 spawn。
+
+    旧口径把「跑过 pose 但没过闸门」的候选也记进 verified_all，后续候选按 htt_conflict（含包含度 0.80）
+    比对 → 真手小框在送 pose 前被判同手重复框（dedupe_pre_pose），伪大框吞真手。
+    """
+    img = np.zeros((480, 640, 3), np.uint8)
+    big = [100.0, 60.0, 400.0, 360.0]        # 300x300：CAND_PAD 裁剪边长 480 → 下面让这条 crop 必败
+    small = [200.0, 160.0, 280.0, 240.0]     # 80x80：裁剪边长 128 → 合成手过闸门
+    pose = SfxSynthPose(fail=lambda side: side >= 400)
+    tracker = htt.HttTracker(htt.htt_stub_det([big, small], [0.90, 0.60]), pose, thr, geom,
+                             batch_pose=False)
+    rec = tracker.frame(img, "sfxT1")
+    full = next((w for w in rec["diagnostics"]["windows"] if w.get("window") == "full"), None)
+    stages = [{"bbox": c["bbox"], "stage": c.get("stage"),
+               "reason": (c.get("dropReason") or "")[:100]} for c in (full["cands"] if full else [])]
+    spawn_boxes = [h["bbox"] for h in rec["handsFull"]]
+    near_dup = {"bbox": [101.0, 61.0, 401.0, 361.0]}       # 与伪大框几乎完全重合（IoU ≥ 0.70、尺寸相近）
+    guard = {"nestedConflict": htt.htt_conflict(small, big),   # 旧口径（含包含度 0.80）会判同手
+             "nestedCover": round(hd2.inter_area(small, big) / max(1e-9, hd2.box_area(small)), 3),
+             "nestedIoU": round(htt.htt_iou(small, big), 3),
+             "nestedNotAbsorbed": htt.htt_pre_pose_dup({"bbox": small}, [], [{"bbox": big}]) is None,
+             "nearDupAbsorbed": htt.htt_pre_pose_dup(near_dup, [], [{"bbox": big}]) is not None,
+             "gatedAbsorbed": htt.htt_pre_pose_dup(near_dup, [{"bbox": big}], []) is not None}
+    return {"stages": stages, "spawnBoxes": spawn_boxes, "handCount": rec["handCount"],
+            "poseCropSides": list(pose.calls), "dedupePrePose": rec["dedupe"]["prePose"],
+            "guard": guard,
+            "pass": (rec["handCount"] == 1 and spawn_boxes == [small]
+                     and [s["stage"] for s in stages] == ["gate", "accepted"]
+                     and rec["dedupe"]["prePose"] == 0
+                     and 480 in pose.calls and 128 in pose.calls
+                     and guard["nestedConflict"] is not None and guard["nestedCover"] >= 0.80
+                     and guard["nestedNotAbsorbed"] and guard["nearDupAbsorbed"]
+                     and guard["gatedAbsorbed"])}
+
+
+def sfx_case_t2_reloc(thr, geom):
+    """T2：Track A 丢失（misses=2）、Track B 健康且位于 A 的 3.0× 救援窗内 → A 不得锚到 B。
+
+    1) `_relocalize` 单独跑：候选落在 B 上 → stage=dedupe_reloc、ok=0、A 的 misses/投票窗不变；
+    2) 同一帧走完整 frame()：handCount 必须是 1（只有 B），A 仍丢失；
+    3) 病态跨手救援（直接把 A 重锚到 B）→ 检测之后的补跑去重必须同帧摘掉重合的那只；
+    4) `_dedupe_tracks` 单元：两条 misses==0 的重合 track → 只留可信度高的。
+    """
+    w, h = 640, 480
+    img = np.zeros((h, w, 3), np.uint8)
+    b_box = [200.0, 160.0, 280.0, 240.0]
+    a_box = [180.0, 150.0, 300.0, 270.0]
+    rect = htt.htt_relocalize_window(a_box, w, h, pad=htt.RELOCALIZE_PAD)
+    local_b = [b_box[0] - rect[0], b_box[1] - rect[1], b_box[2] - rect[0], b_box[3] - rect[1]]
+
+    def cands(tag):
+        box = b_box if tag == "full" else local_b
+        return [{"bbox": list(box), "score": 0.80}]
+
+    det = SfxTagStubDet(cands)
+    # A 的 ROI 边长 = 120×1.55 = 186（misses=2 的丢失期 pad）→ 必败；B 的 ROI 100、救援候选 128 → 过闸门
+    pose = SfxSynthPose(fail=lambda side: side >= 150)
+
+    def build():
+        tracker = htt.HttTracker(det, pose, thr, geom, batch_pose=False)
+        a = sfx_manual_track(1, a_box, hits=5, misses=2, votes=["left", "left", "right"])
+        b = sfx_manual_track(2, b_box, hits=6, misses=0, votes=["left", "left"])
+        tracker.tracks = [a, b]
+        tracker.next_id = 3
+        return tracker, a, b
+
+    tracker, a, b = build()
+    reloc = tracker._relocalize(img, 0)
+    reloc_rows = [{"window": win["window"],
+                   "cands": [[c["bbox"], c["stage"], (c["dropReason"] or "")[:90]]
+                             for c in win["cands"]]} for win in reloc["windows"]]
+    part1 = {"ok": reloc["ok"], "attempt": reloc["attempt"],
+             "dedupeReloc": reloc.get("dedupeReloc"), "aMisses": a["misses"],
+             "aVotes": list(a["votes"]), "aBbox": a["bbox"], "rows": reloc_rows}
+
+    tracker2, a2, b2 = build()
+    rec = tracker2.frame(img, "sfxT2")
+    part2 = {"handCount": rec["handCount"], "trackIds": [x["trackId"] for x in rec["handsFull"]],
+             "aMisses": a2["misses"], "aVotes": list(a2["votes"]),
+             "rescue": {"attempt": rec["rescueAttempts"], "ok": rec["rescueOk"]},
+             "relocDedupe": (rec["diagnostics"]["windows"][0].get("cands") and
+                             [c["stage"] for c in rec["diagnostics"]["windows"][0]["cands"]])}
+
+    tracker3, a3, b3 = build()
+
+    def _bad_reloc(_img, _poses):                        # 病态版本：跨手救援「成功」
+        a3["misses"] = 0
+        a3["bbox"] = list(b3["bbox"])
+        a3["kps21"] = [list(p) for p in b3["kps21"]]
+        return {"attempt": 1, "ok": 1, "windows": [], "poses": 1, "pose_ms": 0.0, "det_ms": 0.0,
+                "dedupeReloc": 0}
+
+    tracker3._relocalize = _bad_reloc
+    rec3 = tracker3.frame(img, "sfxT2dup")
+    part3 = {"handCount": rec3["handCount"], "alive": [t["id"] for t in tracker3.tracks],
+             "dupTracks": len(rec3["diagnostics"]["dupTracks"]), "aMisses": a3["misses"]}
+
+    tracker4, a4, b4 = build()
+    a4["misses"], a4["bbox"], a4["kps21"], a4["hits"] = 0, list(b4["bbox"]), b4["kps21"], 5
+    diag4 = []
+    dup4 = tracker4._dedupe_tracks(diag4)
+    part4 = {"dup": [d["id"] for d in dup4], "alive": [t["id"] for t in tracker4.tracks
+                                                      if t["misses"] < htt.MISS_KILL]}
+
+    return {"part1_relocalize": part1, "part2_frame": part2, "part3_bad_rescue": part3,
+            "part4_dedupe_tracks": part4,
+            "pass": (part1["ok"] == 0 and part1["aMisses"] == 2
+                     and part1["aVotes"] == ["left", "left", "right"]
+                     and part1["dedupeReloc"] >= 1
+                     and any(c[1] == "dedupe_reloc" for r in part1["rows"] for c in r["cands"])
+                     and part2["handCount"] == 1 and part2["trackIds"] == [2]
+                     and part2["aMisses"] >= 1
+                     and part2["aVotes"] == ["left", "left", "right"]
+                     and part3["handCount"] == 1 and part3["alive"] == [2]
+                     and part3["aMisses"] >= htt.MISS_KILL
+                     and part4["dup"] == [1] and part4["alive"] == [2])}
+
+
+def sfx_case_t3_kf():
+    """T3：h=100、vheight=-15 连续外推 30 次 → height/aspect 保持正值，bbox 不退化（旧路径推成 -50 → 1x1）。"""
+    mean0 = np.array([320.0, 240.0, 1.0, 100.0, 0.0, 0.0, 0.0, 0.0], np.float64)
+    mean0[7] = -15.0
+    _, cov = htt.htt_kf_initiate(htt.htt_kf_measure([260.0, 190.0, 380.0, 290.0]))
+    mean, cov2 = np.array(mean0, np.float64), np.array(cov, np.float64)
+    trace = []
+    for _ in range(30):
+        mean, cov2 = htt.htt_kf_predict(mean, cov2)
+        trace.append([round(float(mean[3]), 4), round(float(mean[2]), 4)])
+    box = htt.htt_kf_bbox(mean, 640, 480)
+    old = np.array(mean0, np.float64)                      # 修复前口径：只有 F 外推，无正值保护
+    for _ in range(30):
+        old = htt.KF_F.dot(old)
+    old_box = htt.htt_kf_bbox(old, 640, 480)
+    return {"heightAspectTrace": trace[:4] + trace[-2:], "finalMean": [round(float(mean[i]), 4)
+                                                                      for i in range(8)],
+            "bbox": box, "boxSide": [round(box[2] - box[0], 3), round(box[3] - box[1], 3)],
+            "oldHeight": round(float(old[3]), 3), "oldBbox": old_box,
+            "pass": (float(mean[3]) > 0 and float(mean[2]) > 0
+                     and float(mean[3]) >= htt.KF_MIN_HEIGHT and float(mean[2]) >= htt.KF_MIN_ASPECT
+                     and box[2] > box[0] and box[3] > box[1]
+                     and float(old[3]) < 0 and old_box[2] - old_box[0] <= 1.0
+                     and old_box[3] - old_box[1] <= 1.0)}
+
+
+def sfx_case_t4_dedupe():
+    """T4：C 同时与 A、B 冲突且最可信 → 传递性冲突下 kept 只留 C，任意两项无 htt_conflict。"""
+    def item(box, cred, tag):
+        return {"bbox": [float(v) for v in box], "score": cred[2], "_cred": cred, "tag": tag}
+
+    lo = (htt.DEDUPE_CRED_UNGATED, 0.10, 0.10)
+    hi = (htt.DEDUPE_CRED_GATE, 0.90, 0.90)
+    a, b, c = item([0, 0, 100, 100], lo, "A"), item([120, 0, 220, 100], lo, "B"), \
+        item([10, 0, 210, 100], hi, "C")
+    kept, dropped = htt.htt_dedupe([a, b, c])
+    pairs = [(x["tag"], y["tag"], htt.htt_conflict(x["bbox"], y["bbox"]))
+             for i, x in enumerate(kept) for y in kept[i + 1:]]
+
+    def claim(it):
+        return {"bbox": it["bbox"], "kpsBox": it["bbox"], "kind": "cand", "_cred": it["_cred"],
+                "tag": it["tag"]}
+
+    kept_c, dropped_c = htt.htt_dedupe_claims([claim(a), claim(b), claim(c)])
+    pairs_c = [(x["tag"], y["tag"], htt.htt_conflict(x["bbox"], y["bbox"]))
+               for i, x in enumerate(kept_c) for y in kept_c[i + 1:]]
+    # 输出顺序：kept 按原索引恢复（先保留的在前），不是按可信度重排
+    p, q = item([0, 0, 50, 50], lo, "P"), item([300, 300, 400, 400], hi, "Q")
+    kept_o, _ = htt.htt_dedupe([p, q])
+    return {"kept": [k["tag"] for k in kept], "dropped": [[d[0]["tag"], d[1]["tag"], d[3]]
+                                                          for d in dropped],
+            "conflictsAmongKept": pairs,
+            "claimsKept": [k["tag"] for k in kept_c], "claimsDropped": len(dropped_c),
+            "conflictsAmongClaimsKept": pairs_c, "orderRestored": [k["tag"] for k in kept_o],
+            "pass": ([k["tag"] for k in kept] == ["C"] and not pairs
+                     and [k["tag"] for k in kept_c] == ["C"] and not pairs_c
+                     and len(dropped) == 2 and len(dropped_c) == 2
+                     and [k["tag"] for k in kept_o] == ["P", "Q"])}
+
+
+
 def main():
     trt_register_dll()
     os.makedirs(SFX_DEV, exist_ok=True)
@@ -678,6 +934,10 @@ def main():
         res["cases"]["c3_np_dtype"] = sfx_case_dtype()
         res["cases"]["c4_out_order"] = sfx_case_out_order()
         res["cases"]["c6_vote"] = sfx_case_vote()
+        res["cases"]["d1_t1_prepose"] = sfx_case_t1_prepose(thr, geom)
+        res["cases"]["d2_t2_reloc"] = sfx_case_t2_reloc(thr, geom)
+        res["cases"]["d3_t3_kf"] = sfx_case_t3_kf()
+        res["cases"]["d4_t4_dedupe"] = sfx_case_t4_dedupe()
         if len(boxes) >= 1:
             res["cases"]["c5_handedness"] = sfx_case_handedness(pose, thr, geom, img, boxes[0])
         if len(boxes) >= 2:
