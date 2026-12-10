@@ -1,44 +1,48 @@
 # AGENTS.md
 
-本文件只做路由索引：仓库边界 / 分流 / 长期红线 / 文档索引。实现细节与踩坑一律在 `docs/sop/local-dev.md`。
+本文件只做路由索引：仓库拓扑 / 分流 / 长期红线 / 文档索引。实现细节在 `docs/sop/desktop-stack.md`。
+**仓库只剩双手检测栈**（RTMDet-Hand 检测 + RTMPose-Hand 21 点 + TensorRT fp16）；浏览器 MediaPipe 版
+（`src/`、`vendor/`、`assets/`、`index.html`、`styles.css`、`package*`）、单手折叠/匹配链
+（`app.py`、`track.py`、`match.py`、`fold.py`、`templates.*`）与一次性探针/诊断/基准脚本均已删除。
 
 ## 1. 仓库拓扑
 
-- 纯静态 ESM Demo：无构建、无打包器、无测试框架依赖（`package.json` 只有 `@mediapipe/tasks-vision` 一条依赖），静态服务根 = 项目根。
-- `index.html`：唯一页面，只加载 `src/app/main.mjs`；`styles.css`：全部样式，画面镜像只在这里用 `scaleX(-1)`。
-- 核心纯逻辑（零 DOM 依赖，Node 可直接导入）：`src/core/landmarks.mjs`（手性/局部坐标/尺度）、`src/core/fingers.mjs`（逐指几何折叠判定）、`src/core/gesture_fold.mjs`（类别→五指编码 `GESTURE_EXT`、中文名 `GESTURE_ZH`、`foldFromGesture` 类别优先 + 几何兜底 + `certain` 标记）、`src/core/motion.mjs`（帧特征/重采样/DTW/评分/模板）。
-- 浏览器接线与 UI：`src/app/main.mjs`、`src/app/tracking.mjs`（取流 + GestureRecognizer，VIDEO 跟踪 + IMAGE 重捕获）、`src/app/fingers_view.mjs`、`src/app/overlay.mjs`、`src/app/recorder.mjs`、`src/app/matcher.mjs`、`src/app/cards.mjs`、`src/app/store.mjs`（localStorage）、`src/app/probe.mjs`（`/__probe` 自证）。
-- 测试：`tests/unit/` 下 `landmarks` / `fingers` / `gesture_fold` / `motion` / `matcher` 五个 `*.test.mjs`（node:test，`tests/unit/index.js` 聚合），`tests/smoke.mjs` 为纯逻辑端到端冒烟。
-- 推理运行时 `vendor/vision_bundle.mjs` + `vendor/wasm/`；应用模型只有 `assets/gesture_recognizer.task`，`assets/hand_landmarker.task` 是旧追踪层模型、`src/` 已不引用：一律**勿改勿删**。
-- 本地服务态：`.dev/serve-server.mjs`、`.dev/serve.log`、`.dev/serve.pid`、`.dev/probe.log`；验收截图输出到 `_shots/`。
-- 桌面栈（当前交付主体）：`py/app.py`（主循环 + 标定状态机 + 按键）、`py/track.py`（RTMPose-Hand 会话与 ROI）、`py/fold.py`（三 cue 折叠 + `calibrate`）、`py/match.py`（63 维帧特征 / DTW / 滚动匹配）、`py/templates.py`（模板存取）、`py/handedness.py`（叉积手性）、`py/detect_image.py`（letterbox / SimCC 解码）。
-- 运行环境与数据：`.venv/`（python 3.13.13 + onnxruntime，勿手改内部文件）、`py/models/`（`end2end.onnx` 等模型，勿改勿删）、`py/config.json`（唯一行为开关，含 `mode`）、`py/templates.json`（录制模板落盘）。
-- 双环境与 TRT 产物：`.venv`（3.13，CPU/onnxruntime）为交付默认；`.venv-trt`（3.11 + TensorRT 11.5.0.63）为 TRT 实验环境，SDK 解压在 `third_party/TensorRT`（`bin/` 的 `nvinfer*.dll`，wheel 在其 `python/`），engine 落 `py/engines/`；后端开关是 `py/config.json` 的 `backend`（`cpu|trt-fp32|trt-fp16`，可 `py/app.py --backend` 覆盖）。红线不变：不改 `.venv`、不改 `py/models/*`。
+- 检测栈入口：`py/camera_two_hand_check.py`（真机摄像头验证，唯一带窗口的脚本）。
+- 跟踪主路径：`py/hand_track_two.py`（`HttTracker`，Track-by-Pose + Detect-on-Demand）；旧整帧/半幅窗口方案
+  留在 `py/hand_detect_two.py`（`Detector` / `Pose` / `run`），两个模块共用同一套闸门与手性。
+- 纯逻辑：`py/detect_image.py`（letterbox / SimCC 解码 / `gate_metrics` / `gate_verdict` / `gate_config`）、
+  `py/handedness.py`（叉积手性）、`py/trt_backend.py`（DLL 注册 + `TRTSession`）、`py/cams.py`（分辨率协商）。
+- 构建与抓取：`py/hand_det_fetch.py`、`py/fetch_model.py`（模型）、`py/rtmdet_trt_build.py`、`py/trt_build.py`
+  （引擎，依赖 `py/trt_fp16_onnx.py`）、`py/trt_probe.py`（只读自检）。
+- 自检：`py/smoke_two_hand.py`（3 帧双手合成图 + 3 帧单手图，末行单行 JSON）。
+- 行为开关只有 `py/config.json`（闸门阈值、`max_area_ratio` 等，`detect_image.gate_config` 读取）。
+- 不入库、可重建：`py/models/*`（两个 onnx）、`py/engines/*`（fp16 引擎与中间 onnx）、`third_party/TensorRT/`
+  （SDK 解压）、`.venv/`、`.venv-trt/`；`.dev/`、`_shots/`、`.research/`、`.dsh/` 是本机运行态与证据。
 
 ## 2. 业务分流与状态机
 
-- 改识别算法 → `src/core/landmarks.mjs`、`src/core/fingers.mjs`、`src/core/gesture_fold.mjs`、`src/core/motion.mjs` + `tests/unit/`；改交互/UI → `src/app/` + `index.html` + `styles.css`。
-- 两侧只能经已定接口互通：`computeFingerStates`、`foldFromGesture`、`frameFeature`、`bestMatch`、`createTemplate`、`resolveHandedness`；`src/app/` 不得复制 core 算法。
-- 新算法先进 `src/core/` 并在 `tests/` 覆盖，再由 `src/app/` 接线；`src/core/` 不得 import 任何 `src/app/` 模块。
-- 识别状态机：未检出 → 追踪（类别优先 + 几何兜底的五指折叠度）→ 采样窗不足显示「采集中」→ 同手性模板 DTW 打分，达 `MATCH_THRESHOLD` 卡片转绿。
-- 手卡标签三态：`追踪中 · <中文类别>`、`追踪中 · 折叠不确定`（类别未命中或 `score < 0.5`）、`未检测到`。
-- 启动状态机：`#app.dataset.ready` 取 `0` / `1` / `error`，无头验收只认 `1`（首帧推理完成）。
+- 改跟踪策略（何时跑检测、track 生命周期、去重）→ `py/hand_track_two.py`；改检测窗口/候选验证 →
+  `py/hand_detect_two.py`；改闸门或解码 → `py/detect_image.py`；改手性 → `py/handedness.py`。
+- 一键对照：`GESTURE_TWO_HAND_MODE=detect` 走 `hand_detect_two.run`，缺省 `track` 走 `HttTracker.frame`。
+- 每帧状态机：track 逐个 pose → 过闸门即更新（`misses` 清零）→ 按需触发检测补手 → 同手去重 → 连续丢
+  `MISS_KILL(6)` 帧才摘除；末行 JSON 带 `frames_track_count` 与 `second_track_miss_reasons`。
+- 会话/窗口/摄像头只允许出现在 `cthc_run()` / `__main__`：`import camera_two_hand_check` 不得开摄像头。
 
 ## 3. 长期授权与红线
 
-- 长期授权：用项目库 `gesture-dev` 的 `serve({action})` 起停 8848 静态服务、`run_checks` 跑单测与冒烟、`web_check` 做无头截图。
-- 红线：不引入 CDN 或任何联网运行时资源；推理运行时与模型只从 `vendor/`、`assets/` 本地路径读。
-- 红线：不动 `vendor/vision_bundle.mjs`、`vendor/wasm/` 与 `assets/*.task`；不改 `@mediapipe/tasks-vision` 版本。
-- 红线：折叠判据只准走「类别优先 + 几何兜底」（`foldFromGesture`）——类别未命中或 `score < 0.5` 必须回退几何并在卡片显示「折叠不确定」，不得只留几何判定、不得补造类别或放宽阈值。
-- 红线：不加技能层、音效、特效、图标、冷却——本 demo 只做识别与匹配内核。
-- 红线：不改测试迁就实现；无头验收只证明管线跑通，不得表述为真实摄像头验证。
-- 红线：检测与折叠以桌面栈（`py/`）为准，浏览器版 `src/` 仅作遗留对照，不要在其上继续加功能。
-- 红线：不改 `.venv` 内容与模型文件（`py/models/*`）；行为差异只靠 `py/config.json` 调。
+- 红线：不改 `.venv` 内容，不改 `py/models/*` 与 `py/engines/*`（要换就重跑构建脚本重新生成）。
+- 红线：不用无头验收替代真机验证——离线合成图与 `py/smoke_two_hand.py` 只证明管线跑通，摄像头链路的
+  双手效果必须真机跑 `py/camera_two_hand_check.py` 并看标注图。
+- 红线：闸门与手性口径只有一份（`detect_image.gate_verdict` + `kpsScoreMean ≥ 0.30`、
+  `handedness.hn_compute_handedness`）；不许在别处复制一份阈值另立标准。
+- 红线：不加技能层、音效、特效、图标、冷却——本仓库只做检测/关键点/手性内核。
+- 红线：不改测试迁就实现；新一次性脚本不得进仓（放 `.dev/`）。
 
-## 4. 知识路由索引
+## 4. 文档索引
 
 | 文档 | 何时读 |
 |---|---|
-| `docs/sop/local-dev.md` | 浏览器版遗留栈：起停服务、跑单测/冒烟、类别编码约定（`1` = 伸直）、伪视频注入不可信的结论与替代验证方法、`probe_log` 排障 |
-| `docs/sop/desktop-stack.md` | 桌面栈：`.venv` 重建与 pip 镜像、依赖版本、模型来源与字节数、bench 方法与稳态耗时、GPU provider 缺 DLL 的结论与回滚、`py_run` 无参数边界、离线模式逐帧 JSON 字段 |
-| `README.md` | 面向使用者的说明：录制动作、匹配用法、折叠判定来源与「不确定」的含义、镜像与手性、已知限制 |
+| `README.md` | 面向使用者：环境与 SDK 路径、模型获取与引擎构建、运行与离线自检命令、能力与已知限制 |
+| `docs/sop/desktop-stack.md` | 环境重建与 pip 镜像、依赖版本、模型来源与字节数、TRT 构建参数、`py_run` 边界与逐帧 JSON 字段 |
+| `docs/sop/local-dev.md` | 历史遗留：已删除的浏览器版栈记录，仅供追溯，不要据此加功能 |
+| `docs/adr/` | 技术选型与候选方案证据（MediaPipe 与桌面栈对比、替代栈评估） |
