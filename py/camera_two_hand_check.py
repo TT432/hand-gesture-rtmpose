@@ -2,12 +2,15 @@
 
 两种模式（CTHC_MODE_ENV 环境变量选，默认 track）：
   track（默认）= py/hand_track_two.py 的 Track-by-Pose 主路径：每个 track 逐帧 pose 更新，检测器只在
-                缺手（有效 track < 2）/ 定期（≥15 帧）/ 某 track 连续丢 ≥3 帧时触发，候选不按分数截断
-                （几何预筛 + 面积降序前 12 + 全帧 pose 上限 8）。
+                 没有近期有效 track / 定期（≥15 帧）/ 某 track 连续丢 ≥3 帧时触发；检测准入面积下限
+                 0.0008、spawn 分数阈值 0.05（已有 2 个有效 track 时仍用 0.07），候选按面积降序取前 12
+                 个验证、全帧 pose 上限 8；接受前后各做一次同手重复框抑制（IoU ≥ 0.30 或小框被大框
+                 包含 ≥ 0.80 时只留面积大的），跟踪阶段不做任何面积/宽高比过滤。
   detect      = 旧实现 py/hand_detect_two.py run(windows=True)：整帧 → 左右半幅兜底，单窗口按分数 top-2
                 pose，留作对照。
-阈值与 21 点闸门两者完全一致（det_score ≥ 0.07、detect_image.gate_verdict + kpsScoreMean ≥ 0.30），
-不做任何阈值改动；摄像头打开复用 py/cams.py 的分辨率协商。
+21 点闸门两者完全一致（detect_image.gate_verdict + kpsScoreMean ≥ 0.30，分数/链长/指尖展开判据未改）；
+检出分数准入两种模式不同：detect 模式 det_score ≥ 0.07，track 模式见上。摄像头打开复用 py/cams.py
+的分辨率协商。
 det_ms 只含检测、pose_ms 只含 pose，两者与 total_ms 都报中位数；另报 track_frames（检测器未触发、
 只靠 pose 跟踪的帧数）、detect_frames（触发了检测器的帧数）、poses_per_frame_median（每帧 pose 次数中位数）。
 逐帧窗口/候选/track 命中与丢弃原因写 .dev/two_hand_camera_report.json，末行 JSON 给汇总。
@@ -218,6 +221,34 @@ def cthc_finish(res, err=None, code=0):
     return code
 
 
+def cthc_notes(mode, backend):
+    """两种模式的阈值/机制说明行（抽成函数，离线 smoke 可以不打摄像头就验字符串与阈值口径一致）。"""
+    notes = ["模式：%s（%s）；检测器 %s；准入口径 track det_score>=%.2f（已有 %d 个有效 track 时 %.2f）"
+             "/ detect det_score>=%.2f；track 面积下限 %.4f；21 点闸门 gate_verdict + kpsScoreMean>=%.2f"
+             % (mode,
+                "Track-by-Pose 主路径 + Detect-on-Demand" if mode == "track"
+                else "旧窗口方案（整帧 + 左右半幅兜底，留作对照）",
+                backend,
+                htt.SPAWN_SCORE_THR, htt.MAX_TRACKS, htt.FULL_SCORE_THR, hd2.DET_SCORE_THR,
+                htt.PREGATE_MIN_AREA, hd2.GATE_KPS_MEAN)]
+    if mode == "track":
+        notes.append("每帧 hand_track_two.HttTracker.frame()：%d 个 track 各做一次 pose（bbox 外扩 "
+                     "%.1f 裁剪 → 21 点闸门，过闸即更新，不跑检测器）；检测器仅在 无近期有效 track/"
+                     "定期(≥%d 帧)/某 track 连续丢 ≥%d 帧 时触发，候选面积降序前 %d + "
+                     "全帧 pose 上限 %d；同手重复框抑制 IoU>=%.2f 或包含>=%.2f 只留面积大的；"
+                     "det_ms 只含检测、pose_ms 只含 pose，均报中位数"
+                     % (htt.MAX_TRACKS, htt.TRACK_PAD, htt.DET_PERIOD, htt.MISS_DETECT,
+                        htt.CAND_VERIFY_MAX, htt.POSE_CAP_FRAME, htt.IOU_DEDUPE,
+                        htt.CONTAIN_DEDUPE))
+    else:
+        notes.append("每帧 hand_detect_two.run(windows=True)：窗口顺序 ①full 整帧 → ②left_half → "
+                     "③right_half（半幅兜底）→ 凑满 2 只通过闸门的手立即停；"
+                     "pose 按需（单窗口只取分数 top-%d，整帧上界 %d 次）；"
+                     "det_ms 只含检测、pose_ms 只含 pose，均报中位数"
+                     % (hd2.POSE_TRIES_PER_WINDOW, hd2.POSE_TRIES_PER_WINDOW * 3))
+    return notes
+
+
 def cthc_count(values):
     """计数器：任意可哈希值的出现次数（按键名字典序返回，便于两次运行对比）。"""
     out = {}
@@ -267,26 +298,7 @@ def cthc_run(res, mode=None):
                        "engine": os.path.relpath(hd2.DET_ENGINE, ROOT).replace("\\", "/")
                        if det.backend == "trt" else None,
                        "ortFallbackError": det.error}
-    res["notes"].append("模式：%s（%s）；检测器 %s；检测阈值 det_score>=%.2f（未改），21 点闸门 "
-                        "gate_verdict + kpsScoreMean>=%.2f"
-                        % (mode,
-                           "Track-by-Pose 主路径 + Detect-on-Demand" if mode == "track"
-                           else "旧窗口方案（整帧 + 左右半幅兜底，留作对照）",
-                           det.backend,
-                           hd2.DET_SCORE_THR, hd2.GATE_KPS_MEAN))
-    if mode == "track":
-        res["notes"].append("每帧 hand_track_two.HttTracker.frame()：%d 个 track 各做一次 pose（bbox 外扩 "
-                            "%.1f 裁剪 → 21 点闸门，过闸即更新，不跑检测器）；检测器仅在 缺手(有效 track<2)/"
-                            "定期(≥%d 帧)/某 track 连续丢 ≥%d 帧 时触发，候选几何预筛 + 面积降序前 %d + "
-                            "全帧 pose 上限 %d；det_ms 只含检测、pose_ms 只含 pose，均报中位数"
-                            % (htt.MAX_TRACKS, htt.TRACK_PAD, htt.DET_PERIOD, htt.MISS_DETECT,
-                               htt.CAND_VERIFY_MAX, htt.POSE_CAP_FRAME))
-    else:
-        res["notes"].append("每帧 hand_detect_two.run(windows=True)：窗口顺序 ①full 整帧 → ②left_half → "
-                            "③right_half（半幅兜底）→ 凑满 2 只通过闸门的手立即停；"
-                            "pose 按需（单窗口只取分数 top-%d，整帧上界 %d 次）；"
-                            "det_ms 只含检测、pose_ms 只含 pose，均报中位数"
-                            % (hd2.POSE_TRIES_PER_WINDOW, hd2.POSE_TRIES_PER_WINDOW * 3))
+    res["notes"].extend(cthc_notes(mode, det.backend))
     res["notes"].append("预览窗与标注图都不做镜像；手性按原图叉积判定（与 py/app.py 一致）")
 
     cap, why, info = cthc_cam_open(cv2, CTHC_CAM_INDEX)

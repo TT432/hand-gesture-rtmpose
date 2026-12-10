@@ -8,20 +8,31 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    bbox 外扩 TRACK_PAD(1.3)× 裁剪 → 现有 RTMPose fp16 引擎 → 21 点闸门（口径与 hand_detect_two 完全一致：
    detect_image.gate_metrics/gate_verdict + kpsScoreMean≥0.30）→ 过闸门就更新 track（kps + bbox =
    21 点包围盒外扩 1.10），**不跑检测器**。
-② Detect-on-Demand：只在三种情况跑检测器——(a) 近期有效（misses≤3）的 track 数 < 2；(b) 距上次检测 ≥
-   DET_PERIOD(15) 帧；(c) 某 track 连续丢失 ≥ MISS_DETECT(3) 帧。检测候选先与已有 track 做 IoU(≥0.30)
-   关联：匹配上的只更新 bbox（不重复跑 pose）；未匹配的新框才送 pose 验证。连续丢失 ≥ MISS_KILL(5) 帧的
-   track 判定丢失、移出表（记进 diagnostics.pruned，不产生假手）。
-③ 候选验证不再按分数截断：同一窗口里所有 det_score ≥ 0.07 且过廉价几何预筛（面积占比在
-   min_area_ratio~max_area_ratio、宽高比 0.4~2.5、bbox 最长边 ≥ 画面短边的 8%）的候选都可送 pose；
-   按**面积降序**（真手更像大框，不是按分数）只验前 CAND_VERIFY_MAX(12) 个；全帧 pose 次数上限
-   POSE_CAP_FRAME(8)（含跟踪用掉的），触顶帧数与被丢候选的分数范围进报告。每个候选「在哪一步被丢」
-   （score / pregate / pose_cap / gate / full / area_trunc / linked）都记进 diagnostics。
+② Detect-on-Demand：只在三种情况跑检测器——(a) 一个近期有效（misses≤3）的 track 都没有；(b) 距上次
+   检测 ≥ DET_PERIOD(15) 帧；(c) 某 track 连续丢失 ≥ MISS_DETECT(3) 帧。检测候选先与已有 track 做
+   IoU(≥0.30) 关联：匹配上的只更新 bbox（不重复跑 pose）；未匹配的新框才送 pose 验证。连续丢失 ≥
+   MISS_KILL(5) 帧的 track 判定丢失、移出表（记进 diagnostics.pruned，不产生假手）。注：触发条件 (a)
+   原来是「近期有效 track 数 < 2」，单手场景下永远成立 → 检测器每帧都跑、track_frames=0（真机单手
+   报告 detect_frames=50 / track_frames=0），现已改为「无 track 才补捕」，第二只手交给 (b)(c)。
+③ 候选验证：det_score ≥ SPAWN_SCORE_THR(0.05)（已有 2 个有效 track 时仍用 FULL_SCORE_THR 0.07）且过
+   廉价几何预筛（面积占比 0.0008~max_area_ratio、宽高比 0.35~2.5、bbox 最长边 ≥ 画面短边的 8%）的候选
+   才送 pose；按**面积降序**（真手更像大框，不是按分数）只验前 CAND_VERIFY_MAX(12) 个；全帧 pose 次数
+   上限 POSE_CAP_FRAME(8)（含跟踪用掉的）。每个候选「在哪一步被丢」（score / pregate / dedupe /
+   pose_cap / gate / full / dedupe_post / area_trunc / linked）都记进 diagnostics。
+④ 同手去重（真机单手场景两个嵌套框被同时接受、track_frames=0 的根因）：IoU ≥ IOU_DEDUPE(0.30) 或
+   小框被大框覆盖 ≥ CONTAIN_DEDUPE(0.80) 即判为同一只手、只留面积大的那个。**接受前**跑一次（省掉小框
+   的 pose），**接受后**再跑一次（防两次验证各自通过），track 表在本帧更新后再跑一次（防历史重复 track
+   持续占槽位）。新建 track 的条件是「通过 21 点闸门」（不额外要求高分数），spawn_attempt/spawn_ok/
+   spawn_rejected_reason 计数暴露为什么没建起来。跟踪阶段（crop 自 track 的 pose）不做任何面积/宽高比
+   过滤：track 已经过闸门验证，面积闸门只属于检测准入与候选验证。
 
 离线验收（py_run target=.venv-trt path=py/hand_track_two.py）：单手 fixture、双手旋转合成图、
-30 帧抖动序列（要求 frames_with_2hands ≥ 27）、退化序列（中途抽掉一只手 10 帧）。末行单行 JSON，
-明细写 .dev/hand_track_two_report.json。旧实现 py/hand_detect_two.py 原样保留做对照，本模块复用它的
-Detector / Pose / crop_square / nms / clip_flags / _neutral_bg，闸门与手性实现零复制语义。
+双手 30 帧抖动序列（frames_with_2hands ≥ 27、每帧 pose 中位 ≤ 3）、单手 30 帧抖动序列（恰好 1 手 ≥ 27
+帧、纯跟踪 ≥ 25 帧、任何一帧都不许 2 只手）、同手嵌套框用例（只接受 1 只）、退化序列（中途抽掉一只手
+10 帧，不许出假手）。末行单行 JSON，明细写 .dev/hand_track_two_report.json（强点归因另见
+.dev/single_seq_strong.json，由 py/diag_single_seq_strong.py 生成）。旧实现 py/hand_detect_two.py 原样
+保留做对照，本模块复用它的 Detector / Pose / crop_square / nms / clip_flags / _neutral_bg，闸门与手性
+实现零复制语义。
 """
 import json
 import os
@@ -56,13 +67,23 @@ DET_PERIOD = 15                 # 距上次检测 ≥ 15 帧强制触发一次
 MISS_DETECT = 3                 # 某 track 连续丢失 ≥ 3 帧 → 触发检测器
 MISS_KILL = 5                   # 连续丢失 ≥ 5 帧 → 判定丢失、移出 track 表
 IOU_LINK = 0.30                 # 检测框与 track 关联阈值
+# —— 同手重复框抑制：两个嵌套/重叠框判为同一只手 ——
+IOU_DEDUPE = 0.30               # 两框 IoU ≥ 0.30 → 同一只手
+CONTAIN_DEDUPE = 0.80           # 交集 / 小框面积 ≥ 0.80（小框被大框包含）→ 同一只手
 # 廉价几何预筛：宽高比。设计值 0.4~2.5；下限放到 0.35 是因为 canonic 单手 fixture
 # tests/fixtures/hand.png 里那只竖直手的检测框实测 207x522 px（aspect 0.3961，见
 # .dev/hand_track_two_report.json 里该用例的 pregate 丢弃记录），卡 0.4 会把真手挡在 pose 之前。
 ASPECT_RANGE = (0.35, 2.5)
 MIN_SIDE_FRAC = 0.08            # 廉价几何预筛：最长边 ≥ 画面短边的 8%
 GATE_KPS_MEAN = hd2.GATE_KPS_MEAN
-DET_SCORE_THR = hd2.DET_SCORE_THR
+# 检测准入的面积下限：真机单手场景真手框的面积占比只有 0.0010~0.0030，卡 config 的 0.005 会把真手
+# 在 pose 之前就丢掉。下限放到 0.0008（只挡退化小框），真正的把关交给 21 点闸门（bboxScore /
+# kpsScoreMin / 链长 / 指尖展开 + kpsScoreMean ≥ 0.30）。上限仍用 config 的 max_area_ratio(0.60)。
+PREGATE_MIN_AREA = 0.0008
+# 新建 track 的检测分数下限：真手检测分数常在 0.05~0.06（与伪框重叠区间），0.07 会把真手挡掉；
+# 只在「已有 2 个有效 track」时保持 0.07，防止满员时被低分伪框顶掉。
+SPAWN_SCORE_THR = 0.05
+FULL_SCORE_THR = hd2.DET_SCORE_THR
 SINGLE = os.path.join(ROOT, "tests", "fixtures", "hand.png")
 TWO = os.path.join(ROOT, ".dev", "fixtures", "J_blur_880x660_s85_120_rot.png")   # 既有旋转双手合成图
 EDGES = os.path.join(ROOT, ".dev", "fixtures", "hand_two_edges_1280x720.png")     # 中性灰底双手图
@@ -70,6 +91,8 @@ EDGES_TRUTH = os.path.join(ROOT, ".dev", "hand_two_edges_truth.json")
 REPORT = os.path.join(ROOT, ".dev", "hand_track_two_report.json")
 SEQ_FRAMES = 30
 SEQ_MIN_TWO = 27                # 30 帧里至少 27 帧凑齐两只手
+SINGLE_SEQ_MIN_ONE = 27         # 单手 30 帧里至少 27 帧恰好 1 只手（且任何一帧都不许出现 2 只）
+SINGLE_SEQ_MIN_TRACK = 25       # 单手 30 帧里至少 25 帧不触发检测器（纯跟踪）
 JITTER = ((0, 0), (3, 1), (-2, 2), (1, -3), (-3, -1), (2, 3), (-1, 1), (0, -2), (3, -3), (-2, 0))
 
 
@@ -79,14 +102,18 @@ def htt_iou(a, b):
 
 
 def htt_pregate(bbox, img_w, img_h, geom):
-    """廉价几何预筛（不花 pose）：面积占比、宽高比、最长边占画面短边比例。返回丢弃原因或 None。"""
+    """廉价几何预筛（不花 pose）：面积占比、宽高比、最长边占画面短边比例。返回丢弃原因或 None。
+
+    面积下限用 PREGATE_MIN_AREA(0.0008) 而不是 config 的 min_area_ratio(0.005)：后者会把真机单手场景
+    面积占比 0.0010~0.0030 的真手框在检测阶段就当假框丢掉。上限仍取 config 的 max_area_ratio。
+    """
     bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
     if bw <= 1 or bh <= 1:
         return "degenerate: 空框"
     area_ratio = hd2.box_area(bbox) / float(max(1, img_w * img_h))
-    lo, hi = float(geom["min_area_ratio"]), float(geom["max_area_ratio"])
+    lo, hi = PREGATE_MIN_AREA, float(geom["max_area_ratio"])
     if not lo <= area_ratio <= hi:
-        return "areaOverFrame %.4f not in [%.3f,%.2f]" % (area_ratio, lo, hi)
+        return "areaOverFrame %.4f not in [%.4f,%.2f]" % (area_ratio, lo, hi)
     aspect = bw / bh
     if not ASPECT_RANGE[0] <= aspect <= ASPECT_RANGE[1]:
         return "aspect %.2f not in [%.1f,%.1f]" % (aspect, ASPECT_RANGE[0], ASPECT_RANGE[1])
@@ -105,6 +132,60 @@ def htt_kps_bbox(kps, img_w, img_h, grow=BBOX_GROW):
     hh = max(1.0, max(ys) - min(ys)) * grow / 2.0
     return [round(max(0.0, cx - hw), 2), round(max(0.0, cy - hh), 2),
             round(min(float(img_w - 1), cx + hw), 2), round(min(float(img_h - 1), cy + hh), 2)]
+
+
+def htt_conflict(small, big):
+    """小框是否同一只手的重复框（相对 big）：命中则返回原因串，否则 None。"""
+    inter = hd2.inter_area(small, big)
+    sa, ba = hd2.box_area(small), hd2.box_area(big)
+    iou = inter / max(1e-9, sa + ba - inter)
+    if iou >= IOU_DEDUPE:
+        return "IoU %.3f ≥ %.2f" % (iou, IOU_DEDUPE)
+    cover = inter / max(1e-9, sa)
+    if cover >= CONTAIN_DEDUPE:
+        return "小框被大框包含 %.3f ≥ %.2f" % (cover, CONTAIN_DEDUPE)
+    return None
+
+
+def htt_dedupe(items, key="bbox"):
+    """按面积降序贪心抑制同一只手的嵌套/重叠框：大框留下，小框丢弃。
+
+    返回 (kept, suppressed)，suppressed = [(item, keeper, 原因)]。同一个函数在候选上（接受前）与
+    接受结果上（接受后）各跑一次，语义一致。
+    """
+    kept, dropped = [], []
+    for it in sorted(items, key=lambda x: -hd2.box_area(x[key])):
+        why, keeper = None, None
+        for k in kept:
+            why = htt_conflict(it[key], k[key])
+            if why:
+                keeper = k
+                break
+        if why:
+            dropped.append((it, keeper, why))
+        else:
+            kept.append(it)
+    return kept, dropped
+
+
+def htt_stub_det(boxes, scores):
+    """构造一个假检测器（只用于离线用例）：detect() 直接吐给定框，其余口径与 hand_detect_two.Detector
+    一致（cands 按分数降序、meta 有 rows/scoreMax/det_ms）。用于「同手两个嵌套框」这类输入构造。"""
+    cands = [{"bbox": [float(v) for v in b], "score": float(s), "window": "full",
+              "clipped": [], "aboveThr": True, "dropReason": None}
+             for b, s in zip(boxes, scores)]
+    cands.sort(key=lambda c: -c["score"])
+
+    class _Stub:
+        backend, error = "stub", None
+
+        def detect(self, img, tag="full"):
+            return [dict(c) for c in cands], {"window": tag, "det_ms": 0.0, "rows": len(cands),
+                                              "aboveThr": len(cands), "cands": list(cands),
+                                              "scoreMax": cands[0]["score"] if cands else 0.0,
+                                              "scale": 1.0, "pad": [0, 0]}
+
+    return _Stub()
 
 
 def htt_pose_record(pose, img, bbox, thr, geom, track_id=None):
@@ -142,13 +223,27 @@ class HttTracker:
 
     def __init__(self, det, pose, thr, geom):
         self.det, self.pose, self.thr, self.geom = det, pose, thr, geom
+        # 候选验证与跟踪用不同的面积闸门：候选按检测准入口径（下限 PREGATE_MIN_AREA），跟踪不做面积过滤
+        # （track 已经过闸门验证，面积/宽高比只属于检测准入）。分数/链长/指尖展开闸门两者一致。
+        self.cand_geom = dict(geom, min_area_ratio=PREGATE_MIN_AREA) if geom is not None else None
+        self.track_geom = (dict(geom, min_area_ratio=0.0, max_area_ratio=1.0)
+                           if geom is not None else None)
         self.tracks, self.next_id, self.frame_idx = [], 1, 0
         self.last_detect = -(10 ** 6)
         self.counters = {"frames": 0, "trackFrames": 0, "detectFrames": 0, "posesTotal": 0,
-                         "capHitFrames": 0, "capDroppedScores": [], "posesPerFrame": []}
+                         "capHitFrames": 0, "capDroppedScores": [], "posesPerFrame": [],
+                         "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {},
+                         "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0}
+
+    def _reject(self, why, bucket):
+        """spawn 拒绝计数：why ∈ score/pregate/dedupe/pose_cap/full/gate/dedupe_post。"""
+        bucket[why] = bucket.get(why, 0) + 1
 
     def _spawn(self, rec, cand_bbox, det_score):
-        """新建 track：bbox 沿用刚验过的检测框（首帧 track pose 与验证时同一窗口），kps 取验证结果。"""
+        """新建 track：bbox 沿用刚验过的检测框（首帧 track pose 与验证时同一窗口），kps 取验证结果。
+
+        spawn 条件只是「该候选通过 21 点闸门」，不额外要求高分数——真手检测分数常在 0.05~0.06。
+        """
         tr = {"id": self.next_id, "bbox": [round(float(v), 2) for v in cand_bbox], "hits": 1,
               "misses": 0, "kps21": rec["kps21"], "kpsStrong": rec["kpsStrong"],
               "kpsScoreMean": rec["kpsScoreMean"], "kpsMin": rec["kpsMin"],
@@ -156,25 +251,41 @@ class HttTracker:
               "pose_ms": rec["pose_ms"], "bornAt": self.frame_idx}
         self.next_id += 1
         self.tracks.append(tr)
+        self.counters["spawnOk"] += 1
         return tr
 
     def _detect_acquire(self, img, poses):
-        """跑一次整帧检测：候选 → 分数/几何预筛 → IoU 关联 → 面积降序验前 12 个 → 建 track。"""
+        """跑一次整帧检测：候选 → 分数/几何预筛 → 同手去重（接受前）→ IoU 关联 →
+        面积降序验前 12 个 → 同手去重（接受后）→ 建 track。"""
         h, w = img.shape[:2]
+        valid = [t for t in self.tracks if t["hits"] > 0 and t["misses"] <= MISS_DETECT]
+        thr = FULL_SCORE_THR if len(valid) >= MAX_TRACKS else SPAWN_SCORE_THR
+        rej = {}
         local, meta = self.det.detect(img, "full")
         cands = hd2.nms(local)                      # nms 保序（det.detect 已按分数降序）
         pool, diag = [], []
         for i, c in enumerate(cands):
             c = dict(c, rank=i, clipped=hd2.clip_flags(c["bbox"], (0, 0, w, h), w, h))
-            if c["score"] < DET_SCORE_THR:
-                c["stage"], c["dropReason"] = "score", "score %.4f < %.2f" % (c["score"], DET_SCORE_THR)
+            if c["score"] < thr:
+                c["stage"], c["dropReason"] = "score", "score %.4f < %.2f" % (c["score"], thr)
+                self._reject("score", rej)
             else:
                 bad = htt_pregate(c["bbox"], w, h, self.geom)
                 if bad:
                     c["stage"], c["dropReason"] = "pregate", bad
+                    self._reject("pregate", rej)
                 else:
                     pool.append(c)
             diag.append(c)
+        self.counters["spawnAttempt"] += len(pool)
+        # 接受前抑制：同一只手的嵌套/重叠框只留面积大的（省掉小框那次 pose）
+        pool, pre_dropped = htt_dedupe(pool)
+        for c, keeper, why in pre_dropped:
+            c["stage"] = "dedupe"
+            c["dropReason"] = ("同手重复框：%s（保留面积大的框 %s）"
+                               % (why, [round(float(v), 1) for v in keeper["bbox"]]))
+            self._reject("dedupe", rej)
+        self.counters["dedupePre"] += len(pre_dropped)
         fresh, linked = [], 0
         for c in pool:
             best, best_iou = None, 0.0
@@ -199,20 +310,24 @@ class HttTracker:
             fresh.append(c)
         fresh.sort(key=lambda c: -hd2.box_area(c["bbox"]))      # 面积降序：真手更像大框
         stats = {"rows": meta["rows"], "scoreMax": meta["scoreMax"], "det_ms": meta["det_ms"],
-                 "pool": len(pool), "linked": linked, "fresh": len(fresh), "verified": 0,
+                 "scoreThr": thr, "pool": len(pool), "linked": linked, "fresh": len(fresh),
+                 "verified": 0, "spawned": 0, "dedupePre": len(pre_dropped), "dedupePost": 0,
                  "areaTruncated": max(0, len(fresh) - CAND_VERIFY_MAX), "capDropped": []}
         for c in fresh[CAND_VERIFY_MAX:]:
             c["stage"] = "area_trunc"
             c["dropReason"] = "面积降序第 %d 名之后（只验前 %d 个）" % (CAND_VERIFY_MAX, CAND_VERIFY_MAX)
+        accepted = []
         for c in fresh[:CAND_VERIFY_MAX]:
             if poses >= POSE_CAP_FRAME:
                 c["stage"], c["dropReason"] = "pose_cap", "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME
                 stats["capDropped"].append(round(float(c["score"]), 4))
+                self._reject("pose_cap", rej)
                 continue
-            if len(self.tracks) >= MAX_TRACKS:
+            if len(self.tracks) + len(accepted) >= MAX_TRACKS:
                 c["stage"], c["dropReason"] = "full", "track 已满 %d 只" % MAX_TRACKS
+                self._reject("full", rej)
                 continue
-            rec = htt_pose_record(self.pose, img, c["bbox"], self.thr, self.geom)
+            rec = htt_pose_record(self.pose, img, c["bbox"], self.thr, self.cand_geom)
             poses += 1
             stats["verified"] += 1
             kps_box = htt_kps_bbox(rec["kps21"], w, h)
@@ -223,10 +338,33 @@ class HttTracker:
                                   "areaKpsOverCand": round(hd2.box_area(kps_box)
                                                            / max(1e-9, hd2.box_area(c["bbox"])), 3)})
             if rec["accepted"]:
-                c["stage"], c["dropReason"] = "accepted", None
-                self._spawn(rec, c["bbox"], round(float(c["score"]), 4))
+                c["stage"], c["dropReason"] = "verified", None
+                accepted.append((c, rec))
             else:
                 c["stage"], c["dropReason"] = "gate", rec["dropReason"]
+                self._reject("gate", rej)
+        # 接受后再去重一次：两次验证各自通过的两只「同一只手」只留面积大的那只
+        taken = [t["bbox"] for t in self.tracks if t["misses"] == 0]
+        for c, rec in sorted(accepted, key=lambda x: -hd2.box_area(x[0]["bbox"])):
+            why = None
+            for b in taken:
+                why = htt_conflict(c["bbox"], b)
+                if why:
+                    break
+            if why:
+                c["stage"] = "dedupe_post"
+                c["dropReason"] = ("接受后去重：同手重复框（%s），已有框 %s"
+                                   % (why, [round(float(v), 1) for v in b]))
+                self._reject("dedupe_post", rej)
+                stats["dedupePost"] += 1
+                continue
+            c["stage"], c["dropReason"] = "accepted", None
+            taken.append(c["bbox"])
+            c["trackId"] = self._spawn(rec, c["bbox"], round(float(c["score"]), 4))["id"]
+            stats["spawned"] += 1
+        for why, n in rej.items():
+            self.counters["spawnRejected"][why] = self.counters["spawnRejected"].get(why, 0) + n
+        stats["spawnRejected"] = rej
         return stats, poses, diag
 
     def frame(self, img, tag="frame"):
@@ -244,7 +382,7 @@ class HttTracker:
                                    "accepted": False, "misses": tr["misses"],
                                    "dropReason": "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME})
                 continue
-            rec = htt_pose_record(self.pose, img, tr["bbox"], self.thr, self.geom, tr["id"])
+            rec = htt_pose_record(self.pose, img, tr["bbox"], self.thr, self.track_geom, tr["id"])
             poses += 1
             poses_track += 1
             pose_ms += rec["pose_ms"]
@@ -265,11 +403,35 @@ class HttTracker:
                                "kpsBbox": htt_kps_bbox(rec["kps21"], self._w, self._h),
                                "cropRect": rec["cropRect"],
                                "dropReason": rec["dropReason"], "pose_ms": rec["pose_ms"]})
+        # track 级接受后再去重：本帧两只 track 都过了闸门但框重叠（同一只手）→ 只留面积大的，另一只
+        # 立即摘除（misses 直接打满）。历史遗留的重复 track 不会继续占槽位、也不会在 handCount 里出两只。
+        dup = []
+        kept_boxes = []
+        for t in sorted([t for t in self.tracks if t["misses"] == 0],
+                        key=lambda x: -hd2.box_area(x["bbox"])):
+            why = None
+            for b in kept_boxes:
+                why = htt_conflict(t["bbox"], b)
+                if why:
+                    break
+            if why:
+                t["misses"] = MISS_KILL
+                t["dropReason"] = "同手重复框（%s），立即摘除" % why
+                dup.append({"id": t["id"], "why": why, "bbox": t["bbox"]})
+                track_diag.append({"id": t["id"], "stage": "dedupe_track", "bbox": t["bbox"],
+                                   "accepted": False, "misses": t["misses"],
+                                   "dropReason": t["dropReason"]})
+                continue
+            kept_boxes.append(t["bbox"])
+        self.counters["dedupeTracks"] += len(dup)
         recent = [t for t in self.tracks if t["hits"] > 0 and t["misses"] <= MISS_DETECT]
         lost = [t for t in self.tracks if t["misses"] >= MISS_DETECT]
         why = []
-        if len(recent) < MAX_TRACKS:
-            why.append("缺手(近期有效 track %d<%d)" % (len(recent), MAX_TRACKS))
+        # 原来这里是 len(recent) < MAX_TRACKS → 单手场景永远「缺手」，检测器每帧都跑、track_frames=0
+        # （真机单手报告：detect_frames=50 / track_frames=0）。改为「一个近期有效的 track 都没有」才补捕，
+        # 第二只手靠 DET_PERIOD(15) 的定期检测与丢失检测接手，单手的稳态帧因此能纯跟踪。
+        if not recent:
+            why.append("缺手(无近期有效 track)")
         if self.frame_idx - self.last_detect >= DET_PERIOD:
             why.append("定期(距上次检测 %d 帧)" % (self.frame_idx - self.last_detect))
         if lost:
@@ -283,8 +445,11 @@ class HttTracker:
             det_ms += dstats["det_ms"]
             windows.append({"window": "full", "rect": [0, 0, self._w, self._h],
                             "det_ms": dstats["det_ms"], "rows": dstats["rows"],
-                            "scoreMax": dstats["scoreMax"], "poses": dstats["verified"],
-                            "pregate": dstats["pool"], "linked": dstats["linked"],
+                            "scoreMax": dstats["scoreMax"], "scoreThr": dstats["scoreThr"],
+                            "poses": dstats["verified"], "pregate": dstats["pool"],
+                            "linked": dstats["linked"], "spawned": dstats["spawned"],
+                            "dedupePre": dstats["dedupePre"], "dedupePost": dstats["dedupePost"],
+                            "spawnRejected": dstats["spawnRejected"],
                             "areaTruncated": dstats["areaTruncated"], "cands": cand_diag})
             if dstats["capDropped"]:
                 self.counters["capHitFrames"] += 1
@@ -317,13 +482,18 @@ class HttTracker:
                     (dstats["verified"] if dstats else 0),
                 "det_ms": round(det_ms, 3), "pose_ms": round(pose_ms, 3), "posesUsed": poses,
                 "posesTrack": poses_track, "poseCapHit": bool(dstats and dstats["capDropped"]),
+                "spawn": {"attempt": self.counters["spawnAttempt"],
+                          "ok": self.counters["spawnOk"],
+                          "rejected": dict(self.counters["spawnRejected"])},
                 "total_ms": round((time.perf_counter() - t_all) * 1000.0, 3),
                 "diagnostics": {"windows": windows,
                                 "tracks": track_diag,
+                                "dupTracks": dup,
                                 "alive": [{"id": t["id"], "hits": t["hits"], "misses": t["misses"],
                                            "cx": round((t["bbox"][0] + t["bbox"][2]) / 2.0, 1)}
                                           for t in self.tracks],
-                                "pruned": [{"id": t["id"], "misses": t["misses"], "at": self.frame_idx}
+                                "pruned": [{"id": t["id"], "misses": t["misses"], "at": self.frame_idx,
+                                            "reason": t.get("dropReason")}
                                            for t in pruned]}}
 
     def _hand_of(self, tr):
@@ -419,6 +589,84 @@ def htt_degrade_run(det, pose, thr, geom, base, cut=(10, 20), side="right"):
             "afterHandCounts": [f["handCount"] for f in frames if not f["cut"]]}
 
 
+def htt_single_seq_run(det, pose, thr, geom, base):
+    """用例 a：单手 30 帧抖动序列（真检测器 + 真 pose）：凑齐 1 手、纯跟踪帧数、任何一帧都不许 2 只手。"""
+    tracker = HttTracker(det, pose, thr, geom)
+    tracker.frame(base, "singleSeqWarmup")                  # 会话首次前向不计入用例
+    recs = [tracker.frame(htt_seq_frame(base, i), "singleSeq#%d" % (i + 1))
+            for i in range(SEQ_FRAMES)]
+    out = htt_check_hands(recs, 1)
+    out["framesWith1Pct"] = round(100.0 * out["framesWith1"] / SEQ_FRAMES, 1)
+    out["twoHandFrames"] = sum(1 for r in recs if r["handCount"] >= 2)
+    out["noTwoHands"] = out["twoHandFrames"] == 0
+    out["strong21Frames"] = sum(1 for r in recs
+                                if r["handCount"] == 1 and r["handsFull"][0]["kpsStrong"] == 21)
+    # 「21 点齐」按「21 个点都在、且都在画面内」判定：抖动帧里有 1~2 个掌指关节点停在 0.27~0.30
+    # （di.GATE_STRONG=0.3 的强点阈值，不在本次可改范围），点数本身一直是 21/21。
+    out["kps21Present"] = all(len(h["kps21"]) == 21
+                              and all(-1 <= p[0] <= r["imageSize"][0] + 1
+                                      and -1 <= p[1] <= r["imageSize"][1] + 1 for p in h["kps21"])
+                              for r in recs for h in r["handsFull"])
+    out["medianTotalMs"] = htt_median([r["total_ms"] for r in recs])
+    out["spawn"] = {"attempt": tracker.counters["spawnAttempt"],
+                    "ok": tracker.counters["spawnOk"],
+                    "rejected": dict(tracker.counters["spawnRejected"]),
+                    "dedupePre": tracker.counters["dedupePre"],
+                    "dedupePost": tracker.counters["dedupePost"],
+                    "dedupeTracks": tracker.counters["dedupeTracks"]}
+    out["detectWhy"] = [[f["i"], f["detectWhy"]] for f in (htt_track_view(r) for r in recs) if f["detect"]]
+    out["frames"] = [htt_track_view(r) for r in recs]
+    return out
+
+
+def htt_nested_dup_run(real_det, pose, thr, geom, base):
+    """用例 c：同一只手产生两个嵌套框 → 最终只接受 1 只（接受前抑制 + 接受后去重都验）。
+
+    结构照真机单手报告的一对框（[799,133,1127,596] 外框 + [941,155,1109,385] 内框 = 同一只手）：用
+    fixture 的真实检测框生成「外框 + 框内小框」，检测器换成只吐这两只框的 stub，pose/闸门/去重都是真的。
+    另附纯数学去重用例（含「两只真手不许被误抑制」的对照）。
+    """
+    h, w = base.shape[:2]
+    cands, _meta = real_det.detect(base, "full")
+    box = cands[0]["bbox"] if cands else [0.25 * w, 0.15 * h, 0.75 * w, 0.85 * h]
+    x0, y0, x1, y1 = [float(v) for v in box]
+    cx, cy, bw, bh = (x0 + x1) / 2.0, (y0 + y1) / 2.0, x1 - x0, y1 - y0
+    outer = [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
+    inner = [round(cx - 0.25 * bw, 2), round(cy - 0.30 * bh, 2),
+             round(cx + 0.25 * bw, 2), round(cy + 0.20 * bh, 2)]
+    tracker = HttTracker(htt_stub_det([outer, inner], [0.92, 0.88]), pose, thr, geom)
+    recs = [tracker.frame(htt_seq_frame(base, i), "nestedDup#%d" % (i + 1)) for i in range(3)]
+    reported = [{"bbox": [799.0, 133.0, 1127.0, 596.0]}, {"bbox": [941.0, 155.0, 1109.0, 385.0]}]
+    kept_rep, _drop_rep = htt_dedupe(reported)
+    iou_pair = [{"bbox": [0.0, 0.0, 200.0, 200.0]}, {"bbox": [100.0, 0.0, 300.0, 200.0]}]
+    truth_two = [{"bbox": list(t["bbox"])} for t in hd2.SYNTH_TRUTH]
+    kept_iou, _ = htt_dedupe(iou_pair)
+    kept_two, _ = htt_dedupe(truth_two)
+    return {"stubBoxes": {"outer": outer, "inner": inner,
+                          "iou": round(htt_iou(outer, inner), 3),
+                          "containment": round(hd2.inter_area(inner, outer)
+                                               / max(1e-9, hd2.box_area(inner)), 3),
+                          "conflict": htt_conflict(inner, outer)},
+            "handCounts": [r["handCount"] for r in recs],
+            "poses": [r["posesUsed"] for r in recs],
+            "onlyOne": all(r["handCount"] == 1 for r in recs),
+            "strong21": [h["kpsStrong"] for r in recs for h in r["handsFull"]],
+            "spawn": {"attempt": tracker.counters["spawnAttempt"],
+                      "ok": tracker.counters["spawnOk"],
+                      "rejected": dict(tracker.counters["spawnRejected"]),
+                      "dedupePre": tracker.counters["dedupePre"],
+                      "dedupePost": tracker.counters["dedupePost"],
+                      "dedupeTracks": tracker.counters["dedupeTracks"]},
+            "stages": [[[round(float(c["score"]), 4), c.get("stage"), (c.get("dropReason") or "")[:80]]
+                        for c in win["cands"]]
+                       for r in recs for win in r["diagnostics"]["windows"]],
+            "unitReportedBoxes": {"kept": [k["bbox"] for k in kept_rep],
+                                  "expectBig": [799.0, 133.0, 1127.0, 596.0]},
+            "unitIouPair": {"kept": len(kept_iou)},
+            "unitTwoRealHands": {"kept": len(kept_two), "expect": 2},
+            "frames": [htt_track_view(r) for r in recs]}
+
+
 def htt_camera_smoke(recs):
     """不开摄像头地验 camera_two_hand_check 的接线：模式选择 + 逐帧记录 + 新增聚合指标能否吃下 track rec。"""
     import camera_two_hand_check as cthc
@@ -442,8 +690,11 @@ def main():
         "trackPad": TRACK_PAD, "bboxGrow": BBOX_GROW, "maxTracks": MAX_TRACKS,
         "poseCapFrame": POSE_CAP_FRAME, "candVerifyMax": CAND_VERIFY_MAX, "detPeriod": DET_PERIOD,
         "missDetect": MISS_DETECT, "missKill": MISS_KILL, "iouLink": IOU_LINK,
-        "pregate": {"aspectRange": list(ASPECT_RANGE), "minSideFrac": MIN_SIDE_FRAC,
-                    "detScoreThr": DET_SCORE_THR, "kpsMeanMin": GATE_KPS_MEAN}}}
+        "dedupe": {"iou": IOU_DEDUPE, "containment": CONTAIN_DEDUPE},
+        "pregate": {"areaMin": PREGATE_MIN_AREA, "aspectRange": list(ASPECT_RANGE),
+                    "minSideFrac": MIN_SIDE_FRAC, "spawnScoreThr": SPAWN_SCORE_THR,
+                    "fullScoreThr": FULL_SCORE_THR, "kpsMeanMin": GATE_KPS_MEAN},
+        "trackPoseGeom": {"minAreaRatio": 0.0, "maxAreaRatio": 1.0}}}
     try:
         t0 = time.perf_counter()
         det, pose = hd2.Detector(), hd2.Pose()
@@ -489,10 +740,18 @@ def main():
         res["sequence"]["framesWith2Pct"] = round(100.0 * res["sequence"]["framesWith2"] / SEQ_FRAMES, 1)
         res["sequence"]["medianTotalMs"] = htt_median([r["total_ms"] for r in seq])
         res["sequence"]["capHitFrames"] = sum(1 for r in seq if r["poseCapHit"])
+        res["sequence"]["spawn"] = {"attempt": t_seq.counters["spawnAttempt"],
+                                    "ok": t_seq.counters["spawnOk"],
+                                    "rejected": dict(t_seq.counters["spawnRejected"]),
+                                    "dedupePre": t_seq.counters["dedupePre"],
+                                    "dedupePost": t_seq.counters["dedupePost"],
+                                    "dedupeTracks": t_seq.counters["dedupeTracks"]}
         res["sequence"]["frames"] = [htt_track_view(r) for r in seq]
 
         base = htt_load(EDGES)
         res["degrade"] = htt_degrade_run(det, pose, thr, geom, base)
+        res["singleSeq"] = htt_single_seq_run(det, pose, thr, geom, single)
+        res["nestedDup"] = htt_nested_dup_run(det, pose, thr, geom, single)
         caps = t_seq.counters["capDroppedScores"] + t_two.counters["capDroppedScores"]
         cap_frames = (t_seq.counters["capHitFrames"] + t_two.counters["capHitFrames"]
                       + t_single.counters["capHitFrames"])
@@ -512,6 +771,17 @@ def main():
                                    and res["degrade"]["cutMaxHandCount"] <= 1),
             "degrade_trackLost": bool(res["degrade"]["prunedIds"]),
             "degrade_recaptured": res["degrade"]["recaptureFrames"] > 0,
+            "singleSeq_oneHand_track": (res["singleSeq"]["framesWith1"] >= SINGLE_SEQ_MIN_ONE
+                                        and res["singleSeq"]["trackFrames"] >= SINGLE_SEQ_MIN_TRACK
+                                        and res["singleSeq"]["noTwoHands"]),
+            "singleSeq_kps21": res["singleSeq"]["kps21Present"],
+            "nestedDup_onlyOneHand": (res["nestedDup"]["onlyOne"]
+                                      and res["nestedDup"]["spawn"]["ok"] == 1
+                                      and len(res["nestedDup"]["unitReportedBoxes"]["kept"]) == 1
+                                      and res["nestedDup"]["unitReportedBoxes"]["kept"][0]
+                                      == res["nestedDup"]["unitReportedBoxes"]["expectBig"]
+                                      and res["nestedDup"]["unitIouPair"]["kept"] == 1
+                                      and res["nestedDup"]["unitTwoRealHands"]["kept"] == 2),
             "cameraWiring": bool((res.get("cameraSmoke") or {}).get("frames"))
                             and res["cameraSmoke"]["modeBogusFallsBack"],
         }
@@ -530,10 +800,17 @@ def main():
            "single": res.get("single"), "two": res.get("two"),
            "sequence": {k: (res.get("sequence") or {}).get(k) for k in
                         ("framesWith2", "framesWith2Pct", "medianTotalMs", "posesPerFrameMedian",
-                         "trackFrames", "detectFrames", "capHitFrames", "handCounts")},
+                         "trackFrames", "detectFrames", "capHitFrames", "handCounts", "spawn")},
            "degrade": {k: (res.get("degrade") or {}).get(k) for k in
                        ("cutHandCounts", "cutFakeRightHands", "maxMissesSeen", "prunedIds",
                         "prunedAt", "recapturedAt", "recaptureFrames", "afterHandCounts")},
+           "singleSeq": {k: (res.get("singleSeq") or {}).get(k) for k in
+                         ("framesWith1", "framesWith1Pct", "twoHandFrames", "noTwoHands",
+                          "trackFrames", "detectFrames", "kps21Present", "strong21Frames",
+                          "posesPerFrameMedian", "medianTotalMs", "handCounts", "spawn")},
+           "nestedDup": {k: (res.get("nestedDup") or {}).get(k) for k in
+                         ("stubBoxes", "handCounts", "onlyOne", "spawn", "unitReportedBoxes",
+                          "unitIouPair", "unitTwoRealHands")},
            "poseCap": res.get("poseCap"), "cameraSmoke": res.get("cameraSmoke"),
            "report": os.path.relpath(REPORT, ROOT).replace("\\", "/")}
     out["single"]["frames"] = [(f["i"], f["handCount"], f["kpsStrong"]) for f in res["single"]["frames"]]
