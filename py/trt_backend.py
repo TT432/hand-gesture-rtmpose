@@ -408,10 +408,12 @@ class TRTSession:
         raise RuntimeError("no execute API on %s" % type(self.context).__name__)
 
     def forward(self, tensor):
-        """单张量前向：H2D → execute → D2H → cudaDeviceSynchronize，返回本次输出列表。
+        """单张量前向：H2D → execute → D2H，返回本次输出列表。
 
-        PERF_ON 打开时按段计时并累计进 self.perf（h2d/exec/d2h/sync，单位 ms），为了让 GPU 前向能被
-        单独停表，期间会在 execute 之后补一次 cudaDeviceSynchronize（默认关闭、不影响生产路径）。
+        D2H 走默认流且主机缓冲是 pageable 的，cudaMemcpy 返回时数据已落地，默认路径因此不再补末段
+        cudaDeviceSynchronize（旧版无条件补一次，等于每帧白等一次同步）。
+        PERF_ON 打开时按段计时并累计进 self.perf（h2d/exec/d2h/sync，单位 ms），为了让 GPU 前向与 D2H
+        各自停表会在 execute 之后补一次同步，末段那次也只在这个模式下发生。
         """
         if getattr(self, "_closed", False) or self.inp is None:
             raise RuntimeError("TRTSession 已关闭（close() 后不能再前向）：%s" % self.engine_path)
@@ -456,8 +458,8 @@ class TRTSession:
             perf["d2h_ms"] += (now - t) * 1000.0
             perf["d2hBytes"] += sum(int(i["nbytes"]) for i in self.outs)
             t = now
-        self._chk(self.cuda.cudaDeviceSynchronize(), "cudaDeviceSynchronize")   # 同步后停表
-        if perf is not None:
+        if perf is not None:                               # 只有 PERF_ON 分段计时才需要这次同步（给 d2h 停表）
+            self._chk(self.cuda.cudaDeviceSynchronize(), "cudaDeviceSynchronize")
             perf["sync_ms"] += (time.perf_counter() - t) * 1000.0
         return outs
 
@@ -499,11 +501,20 @@ class TRTSession:
         return [pos[n] for n in req]
 
     def run(self, output_names, feed):
-        """InferenceSession.run 等价物：feed 只取第一个输入张量，返回顺序遵循 output_names。"""
+        """InferenceSession.run 等价物：feed 只取第一个输入张量，返回顺序遵循 output_names。
+
+        校验顺序（T8）：先查 feed 键名、再解析 output_names，两项都通过才真正跑前向——旧版先跑 GPU
+        前向再校验输出名，名字写错等于白跑一次推理还改了上下文状态。
+        """
         if not isinstance(feed, dict) or not feed:
             raise ValueError("feed 必须是非空 dict({input_name: ndarray})")
-        outs = self.forward(next(iter(feed.values())))
-        return [outs[i] for i in self._resolve_outputs(output_names)]
+        unknown = [k for k in feed if k != self.input_name]
+        if unknown:
+            raise ValueError("未知的输入名 %s：本会话输入只有 %s"
+                             % (unknown, [self.input_name]))
+        order = self._resolve_outputs(output_names)
+        outs = self.forward(feed[self.input_name])
+        return [outs[i] for i in order]
 
     def get_providers(self):
         return ["TensorRTExecutionProvider"]

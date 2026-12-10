@@ -1383,6 +1383,7 @@ class HttTracker:
             if dup_taken is not None:
                 c["stage"] = "dedupe_pre_pose"
                 c["dedupe_keep_reason"] = "gate"
+                self._keep_reason("gate", stats)      # T10：与 "area" 分支对等，裁决依据分布不许漏这一笔
                 c["dropReason"] = ("送 pose 前同手去重：与已占位框 IoU %.3f ≥ %.2f（框 %s）"
                                    % (htt_iou(c["bbox"], dup_taken), IOU_PREDEDUPE,
                                       [round(float(v), 1) for v in dup_taken]))
@@ -1643,6 +1644,10 @@ class HttTracker:
             poses = poses_full
         else:
             stats, diag = htt_empty_stats(), []
+        # "full" 窗口只记**全帧检测本身**的耗时（T10）：下面 stats["det_ms"] 还要加局部救援耗时（帧级
+        # dstats["det_ms"] 是总检测耗时），若把累加后的值写进 full 窗口，同一笔救援耗时会同时出现在
+        # "local#N" 窗口和 "full" 窗口里。
+        stats["full_det_ms"] = round(stats["det_ms"], 3)
         stats["det_ms"] = round(stats["det_ms"] + reloc["det_ms"], 3)
         stats["pose_ms"] = round(stats["pose_ms"] + reloc["pose_ms"], 3)
         stats["relocalize"] = {"attempt": reloc["attempt"], "ok": reloc["ok"],
@@ -1768,7 +1773,15 @@ class HttTracker:
             except Exception as exc:                     # noqa: BLE001 - 批量失败必须回落而不是掉帧
                 self.batch_reason = ("批量前向异常，本帧起回落逐手串行：%s: %s"
                                      % (type(exc).__name__, str(exc)[:200]))
+                # 回落前先显式释放批量子会话（T8）：旧版直接丢引用，动态引擎的反序列化会话与 device
+                # buffer 要等 GC 才还，回落路径上等于每帧白占一份显存。释放失败不影响回落本身。
+                closer = getattr(self.batch_pose, "close", None)
                 self.batch_pose, batched = None, {}
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:                # noqa: BLE001 - 释放失败不该打掉本帧的回落
+                        pass
         for tr in tracks_now:
             prior = htt_track_prior(tr)
             if poses >= POSE_CAP_FRAME:
@@ -1800,6 +1813,7 @@ class HttTracker:
             # 「保活」做成了「抖动」。冻结几何后 ROI 保持在最后一次高置信观测（pad 按退化态抬到 1.4），
             # 分数稳定在 0.20~0.24，手不再丢；等高置信恢复（手张开）时几何自动重新收敛。
             low_conf_geom = float(rec["kpsScoreMean"]) < self.spawn_floor
+            reactivated = False
             if rec["accepted"]:
                 nxt = htt_kps_bbox(rec["kps21"], self._w, self._h)
                 tr.update({"hits": tr["hits"] + 1, "misses": 0, "kps21": rec["kps21"],
@@ -1824,11 +1838,14 @@ class HttTracker:
                                   for o, n in zip(tr["bbox"], nxt)]
                     # 观测更新：正常帧用 update，重捕获帧按 re_activate 重置协方差（速度保留）
                     htt_kf_observe(tr, nxt, reactivate=was_lost)
+                    reactivated = bool(was_lost)     # 只有真的执行了 re_activate 才算重捕获（T10）
                 htt_vote_push(tr, (rec["handedness"] or {}).get("label"))
             else:
                 tr["misses"] += 1
                 tr["dropReason"] = rec["dropReason"]
-            self.counters["reactivate"] += 1 if (rec["accepted"] and was_lost) else 0
+            # reactivate 只在低置信冻结分支之外才算：冻结分支不喂 KF（htt_kf_observe 没被调用），
+            # 旧口径「accepted and was_lost」把冻结的那些帧也算成重捕获，统计虚高。
+            self.counters["reactivate"] += 1 if reactivated else 0
             kf_state = "obs" if rec["accepted"] else "prior"
             self.counters["kfStates"][kf_state] = self.counters["kfStates"].get(kf_state, 0) + 1
             track_diag.append({"id": tr["id"], "stage": "track_pose", "bbox": tr["bbox"],
@@ -1898,7 +1915,8 @@ class HttTracker:
             windows.extend(reloc.get("windows") or [])       # 局部重定位窗口（先记，失败才回退全帧）
             if reloc.get("fullDetectRan", True):
                 windows.append({"window": "full", "rect": [0, 0, self._w, self._h],
-                                "det_ms": dstats["det_ms"], "rows": dstats["rows"],
+                                "det_ms": dstats.get("full_det_ms", dstats["det_ms"]),
+                                "rows": dstats["rows"],
                                 "scoreMax": dstats["scoreMax"], "scoreThr": dstats["scoreThr"],
                                 "poses": dstats["verified"], "pregate": dstats["pool"],
                                 "pregateMetrics": dstats["pregate"],

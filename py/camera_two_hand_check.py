@@ -3,12 +3,14 @@
 两种模式（CTHC_MODE_ENV 环境变量选，默认 track）：
   track（默认）= py/hand_track_two.py 的 Track-by-Pose 主路径：每个 track 逐帧 pose 更新，检测器四档触发
                   （启动期 0 track 时**每帧**都跑 / 有效 track<2 且冷却 3 帧 / 定期 ≥15 帧 / 某 track 连续
-                  miss 刚到 3 帧），prune 阈值 6 帧、miss 期间沿用上一次成功的 bbox 继续 pose；检测准入面积
-                  下限 0.0008、最长边 ≥ 画面短边 4%（面积与边长同时越界才拒，两条各自命中次数分别记进
+                  miss 刚到 3 帧），prune 阈值 30 帧（MISS_KILL，= ByteTrack track_buffer）、丢失期由 8 维
+                  恒速 KF 把速度外推成先验框继续 pose，并在先验框 ×3.0 的局部区域跑一次救援检测；检测准入
+                  面积下限 0.0008、最长边 ≥ 画面短边 4%（面积与边长同时越界才拒，两条各自命中次数分别记进
                   pregate.side / pregate.area）、spawn 分数阈值 0.05（已有 2 个有效 track 时仍用 0.07），
-                  新候选裁剪外扩 1.6（track 更新仍 1.3）、候选按面积降序取前 12 个验证、全帧 pose 上限 8；
-                  接受前后各做一次同手重复框抑制（IoU ≥ 0.30 或小框被大框包含 ≥ 0.80 时只留面积大的），
-                  跟踪阶段不做任何面积/宽高比过滤。
+                  新候选裁剪外扩 1.6（track 更新仍 1.25）、候选按面积降序取前 12 个验证、全帧 pose 上限 8；
+                  接受前后各做一次同手重复框抑制（IoU ≥ 0.30 或小框被大框包含 ≥ 0.80 判为同一只手，再按可信度
+                  裁决留谁：htt_dedupe 的可信度序 gate > kps > det > area，面积只在四条判据全平时兜底，不再
+                  「只留面积大的」），跟踪阶段不做任何面积/宽高比过滤。
   detect      = 旧实现 py/hand_detect_two.py run(windows=True)：整帧 → 左右半幅兜底，单窗口按分数 top-2
                 pose，留作对照。
 21 点闸门两者完全一致（detect_image.gate_verdict + kpsScoreMean ≥ 0.30，分数/链长/指尖展开判据未改）；
@@ -175,6 +177,35 @@ def cthc_engine(mode, det, pose, thr, geom):
 
 
 
+def cthc_release(engine, det, pose):
+    """显式释放本模块拉起的会话（T8）：engine["close"]() + det/pose 的 sess.close()。
+
+    track 模式的 engine["close"] 走 HttTracker.close()（动态引擎的批量子会话 + device buffer）；det/pose
+    两个 TRT 会话各自持有一份反序列化后的引擎与显存。ORT 的 InferenceSession 没有 close()，所以只对存在
+    且可调用的 close 下手；释放阶段任何异常都只记录不抛（不能把真正的退出码吃掉）。
+    返回 {"engine": bool, "det": bool, "pose": bool, "errors": [str]}，供离线自检取证。
+    """
+    out = {"engine": False, "det": False, "pose": False, "errors": []}
+    closer = (engine or {}).get("close") if isinstance(engine, dict) else None
+    if callable(closer):
+        try:
+            closer()
+            out["engine"] = True
+        except Exception as exc:                          # noqa: BLE001 - 释放失败只记录
+            out["errors"].append("engine.close: %s: %s" % (type(exc).__name__, str(exc)[:200]))
+    for name, obj in (("det", det), ("pose", pose)):
+        fn = getattr(getattr(obj, "sess", None), "close", None)
+        if not callable(fn):
+            continue                                      # ORT 会话没有 close()：跳过，不算失败
+        try:
+            fn()
+            out[name] = True
+        except Exception as exc:                          # noqa: BLE001
+            out["errors"].append("%s.sess.close: %s: %s" % (name, type(exc).__name__,
+                                                            str(exc)[:200]))
+    return out
+
+
 def cthc_frame_record(rec, idx):
     """一帧的紧凑记录（含每手 21 点有效性 + 窗口命中分布），供统计与最佳帧挑选用。
 
@@ -292,14 +323,18 @@ def cthc_notes(mode, backend):
                 htt.PREGATE_MIN_AREA, hd2.GATE_KPS_MEAN)]
     if mode == "track":
         notes.append("每帧 hand_track_two.HttTracker.frame()：%d 个 track 各做一次 pose（bbox 外扩 "
-                     "%.1f 裁剪 → 21 点闸门，过闸即更新，不跑检测器）；检测器四档触发：启动期 0 track "
+                     "%.2f 裁剪 → 21 点闸门，过闸即更新，不跑检测器）；检测器四档触发：启动期 0 track "
                      "时每帧检测（不受冷却/定期限制）/ 有效 track<2 且冷却 ≥%d 帧 / 定期 ≥%d 帧 / "
-                     "某 track 连续 miss 刚到 %d 帧；prune 阈值 %d 帧，miss 期间沿用上次成功的 bbox "
-                     "继续 pose；新候选裁剪外扩 %.1f（track 更新 %.1f）；候选面积降序前 %d + "
-                     "全帧 pose 上限 %d；同手重复框抑制 IoU>=%.2f 或包含>=%.2f 只留面积大的；"
+                     "某 track 连续 miss 刚到 %d 帧；prune 阈值 %d 帧（MISS_KILL），丢失期用 8 维恒速 KF 把"
+                     "速度外推成先验框继续 pose，并在先验框 ×%.1f 的局部区域做救援检测（每 lost track 至多 "
+                     "%d 次 pose，不占普通候选配额）；新候选裁剪外扩 %.1f（track 更新 %.2f）；候选面积降序前 "
+                     "%d + 全帧 pose 上限 %d；同手重复框按可信度裁决（htt_dedupe 序 gate > kps > det > area："
+                     "先比闸门档（含 track 的连续命中 hits），再比 kpsScoreMean、det 分，面积只在四条判据全平"
+                     "时兜底；同手判据 IoU>=%.2f 或小框被包含>=%.2f）；"
                      "det_ms 只含检测、pose_ms 只含 pose，均报中位数"
                      % (htt.MAX_TRACKS, htt.TRACK_PAD, htt.DET_COOLDOWN, htt.DET_PERIOD,
-                        htt.MISS_DETECT, htt.MISS_KILL, htt.CAND_PAD, htt.TRACK_PAD,
+                        htt.MISS_DETECT, htt.MISS_KILL, htt.RELOCALIZE_PAD, htt.RESCUE_POSE_RESERVE,
+                        htt.CAND_PAD, htt.TRACK_PAD,
                         htt.CAND_VERIFY_MAX, htt.POSE_CAP_FRAME,
                         htt.IOU_DEDUPE, htt.CONTAIN_DEDUPE))
     else:
@@ -380,15 +415,15 @@ def cthc_run(res, mode=None):
     res["notes"].extend(cthc_notes(mode, det.backend))
     res["notes"].append("预览窗与标注图都不做镜像；手性按原图叉积判定（与 py/app.py 一致）")
 
-    cap, why, info = cthc_cam_open(cv2, CTHC_CAM_INDEX)
-    if cap is None:
-        return cthc_finish(res, "无法打开摄像头 index=%d：%s。请确认摄像头已插好、"
-                                "没有被其它程序（会议软件/另一个预览窗）占用后重跑"
-                           % (CTHC_CAM_INDEX, why), CTHC_EXIT_CAM_FAIL)
-    print("摄像头已打开：index=%d" % CTHC_CAM_INDEX, flush=True)
-    cam_mod.cams_report_resolution(info)
-    frames, best, best_key = [], None, None
+    cap, frames, best, best_key = None, [], None, None
     try:
+        cap, why, info = cthc_cam_open(cv2, CTHC_CAM_INDEX)
+        if cap is None:
+            return cthc_finish(res, "无法打开摄像头 index=%d：%s。请确认摄像头已插好、"
+                                    "没有被其它程序（会议软件/另一个预览窗）占用后重跑"
+                               % (CTHC_CAM_INDEX, why), CTHC_EXIT_CAM_FAIL)
+        print("摄像头已打开：index=%d" % CTHC_CAM_INDEX, flush=True)
+        cam_mod.cams_report_resolution(info)
         f0 = cam_mod.cams_grab_frame(cv2, cap)
         if f0 is None:
             return cthc_finish(res, "摄像头已打开但读不到首帧（驱动给了空帧）", CTHC_EXIT_CAM_FAIL)
@@ -450,9 +485,13 @@ def cthc_run(res, mode=None):
                 res["notes"].append("用户按 Q 提前结束采集（第 %d 帧）" % idx)
                 break
     finally:
-        cap.release()
+        if cap is not None:
+            cap.release()
         cv2.destroyAllWindows()
         cv2.waitKey(1)
+        rel = cthc_release(engine, det, pose)         # 显式释放 TRT 会话/批量子会话（不靠 GC 收显存）
+        if rel["errors"]:
+            res["notes"].append("会话释放告警：" + "; ".join(rel["errors"]))
 
     res["frames"] = len(frames)
     res["max_hands"] = max([len(f["hands"]) for f in frames], default=0)

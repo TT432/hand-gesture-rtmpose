@@ -555,12 +555,17 @@ def blur_bg(base, size):
 
 
 def rot_tile(tile, box, angle):
-    """绕 tile 中心旋转 ±angle（PIL expand），返回新 tile 与变换后的真值框（tile 内坐标）。"""
+    """绕 tile 中心旋转 ±angle（PIL expand），返回新 tile 与变换后的真值框（tile 内坐标）。
+
+    方向约定（T9）：PIL 的 rotate(+angle) 在 y 轴向上的视觉坐标里是逆时针，落到 y 向下的图像坐标就是
+    M(θ)=[[cosθ, sinθ], [-sinθ, cosθ]]；而 `pts @ rot.T` 施加的是 [[cosθ, -sinθ], [sinθ, cosθ]]。
+    因此点变换必须取 a = -angle，否则真值框朝反方向转，build_variant 回算的标签与贴图不一致。
+    """
     h, w = tile.shape[:2]
     pil = Image.fromarray(tile).rotate(angle, expand=True, resample=Image.Resampling.BICUBIC,
                                        fillcolor=(DET_PAD, DET_PAD, DET_PAD))
     nw, nh = pil.size
-    a = np.deg2rad(angle)
+    a = np.deg2rad(-angle)
     rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
     pts = np.array([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]])
     pts = (pts - np.array([w / 2.0, h / 2.0])) @ rot.T + np.array([nw / 2.0, nh / 2.0])

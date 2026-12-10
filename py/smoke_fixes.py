@@ -38,6 +38,22 @@ e2 手性小夹角置信度（T6）：sinTheta≈0.05 < SIN_GATE 0.15 → label 
 e3 闸门口径唯一（T7）：overrides kps_mean_min_spawn=0.25 下，hand_detect_two.hand_record 与
    hand_track_two.htt_pose_record_kps 的 accepted/gate 逐字段一致（旧口径 0.30 常数会让两者打架）；
    detect_image.gate_rules 不再产出 bboxScore 弱规则（死规则已删），_reason 不再拼第二套地板文本。
+f1 会话释放（T8）：camera_two_hand_check.cthc_release 关掉 engine/det/pose 三条链、ORT 无 close() 不算
+   失败、close 抛异常不外泄；cthc_run 的 finally 里同时 cap.release() 与 cthc_release(...)；批量子会话
+   前向异常回落时先 close 旧 batch_pose 再丢引用（旧版只丢引用，显存等 GC）。
+f2 TRT run 契约（T8）：feed 键名错 / 输出名错都必须在**前向之前**抛 ValueError（假 session 计数前向次数，
+   并与修复前的「先 forward 再校验」同形实现 A/B：旧版两次都白跑一次前向）。
+f3 前向末段同步（T8）：_PERF_ON 关闭时 forward() 不再补 cudaDeviceSynchronize（假 cuda 计数：关=0、开=2），
+   PERF_ON 打开时分段计时（h2d/exec/d2h/sync）照旧可用。
+f4 rot_tile 方向（T9）：纯黑底 + 非对称白矩形 rotate +20° 后，回算真值框与实际非零像素包围盒最大边差
+   ≤2px；同时给出修复前（a=+angle）的偏差做 A/B（必须 >5px，证明该用例能证伪）。
+f5 诊断计数（T10）：①full 窗口只记全帧检测耗时（5ms），帧级 det_ms 才是总耗时（5+3=8ms），旧口径把
+   救援耗时重复记进 full（=8ms）；②送 pose 前命中 taken 预去重（reason=gate）时 dedupeKeepReason 记一笔
+   gate（计数器与 full 窗口两侧都验）；③丢失 track 的低置信冻结分支不喂 KF → 不计 reactivate（旧口径
+   把它也算成重捕获），高置信恢复正常计数。
+f6 文档同步（T11）：README / cthc_notes / 模块 docstring 的 MISS_KILL=30、8 维 KF + 局部救援、去重可信度序
+   gate > kps > det > area、track pad 1.25 与 hand_track_two 常量逐项一致；README 已知限制含「每 60 帧约
+   1 帧假手」那条（no_fake_hand_clean 保持红色不算回归）。
 临时目录落 .dev/smoke_fixes/（不入库），跑完删除；不碰 py/models、py/engines、py/config.json。
 """
 import json
@@ -399,6 +415,7 @@ def sfx_case_out_order():
     inp = {"name": "input", "dtype": "float32", "count": 2}
     x, y = {"name": "simcc_x"}, {"name": "simcc_y"}
     held.inp, held.outs = inp, [x, y]
+    held.input_name = "input"
     held.by_name = {"input": inp, "simcc_x": x, "simcc_y": y}
     held.output_names = ["simcc_x", "simcc_y"]
     held.forward = lambda tensor: [np.full((1, 2), 1.0, "float32"),
@@ -1094,6 +1111,337 @@ def sfx_case_t7_gate_parity(thr, geom):
                      and hd2.GATE_KPS_MEAN == di.GATE_KPS_MEAN_MIN)}
 
 
+class SfxClosable:
+    """带 close() 计数的假会话；boom=True 时 close() 抛异常（验「释放失败不吞退出码」）。"""
+
+    def __init__(self, tag, boom=False):
+        self.tag, self.boom, self.closed = tag, boom, 0
+
+    def close(self):
+        self.closed += 1
+        if self.boom:
+            raise RuntimeError("close boom: " + self.tag)
+
+
+class SfxOrtSess:
+    """模拟 ORT 的 InferenceSession：没有 close() 方法。"""
+
+
+class SfxHolder:
+    """模拟 Detector / Pose：只暴露 sess 属性。"""
+
+    def __init__(self, sess=None):
+        self.sess = sess
+
+
+class SfxBatchBoom:
+    """批量前向必定抛异常的假批量子会话（验回落前先 close）。"""
+
+    def __init__(self):
+        self.closed = 0
+
+    def infer_batch(self, crops):                        # noqa: ARG002 - 只要抛
+        raise RuntimeError("batch boom")
+
+    def close(self):
+        self.closed += 1
+
+
+class SfxTickDet:
+    """假检测器：detect() 返回给定框 + 固定 det_ms（全帧与 local#N 分开计），用于核对耗时归属。"""
+
+    backend, error = "stub", None
+
+    def __init__(self, boxes, scores, full_ms=5.0, local_ms=3.0):
+        self.boxes, self.scores = [list(b) for b in boxes], list(scores)
+        self.full_ms, self.local_ms, self.calls = full_ms, local_ms, []
+
+    def detect(self, img, tag="full"):                   # noqa: ARG002 - 坐标不重要
+        self.calls.append(tag)
+        cands = [{"bbox": [float(v) for v in b], "score": float(s), "window": tag,
+                  "clipped": [], "aboveThr": True, "dropReason": None}
+                 for b, s in zip(self.boxes, self.scores)]
+        return cands, {"window": tag,
+                       "det_ms": self.local_ms if str(tag).startswith("local") else self.full_ms,
+                       "rows": len(cands), "aboveThr": len(cands), "cands": list(cands),
+                       "scoreMax": cands[0]["score"] if cands else 0.0,
+                       "scale": 1.0, "pad": [0, 0]}
+
+
+def sfx_seed_track(pose, thr, geom, img, box, misses=0, hits=3):
+    """按真 pose 的 21 点手工造一个 track（省掉走检测建 track 的步骤）。"""
+    rec = htt.htt_pose_record(pose, img, box, thr, geom)
+    return {"id": 1, "bbox": [float(v) for v in box], "hits": hits, "misses": misses,
+            "kps21": rec["kps21"], "kpsStrong": rec["kpsStrong"],
+            "kpsScoreMean": rec["kpsScoreMean"], "kpsMin": rec["kpsMin"],
+            "handedness": rec["handedness"], "source": "detect", "detScore": 0.9,
+            "pose_ms": rec["pose_ms"], "bornAt": 0}
+
+
+def sfx_case_t8_release(pose, thr, geom, img, boxes):
+    """f1（T8.1）：会话显式释放——engine/det/pose 三条链路都关、ORT 无 close 不算失败、close 抛异常不外泄；
+    批量前向异常回落时必须先 close 旧的批量子会话再丢引用。"""
+    import inspect
+
+    eng, det_sess, pose_sess = SfxClosable("engine"), SfxClosable("det"), SfxClosable("pose")
+    both = cthc.cthc_release({"close": eng.close}, SfxHolder(det_sess), SfxHolder(pose_sess))
+    ort = cthc.cthc_release({"close": lambda: None}, SfxHolder(SfxOrtSess()),
+                            SfxHolder(SfxOrtSess()))
+    boom = cthc.cthc_release({"close": SfxClosable("x", boom=True).close},
+                             SfxHolder(SfxClosable("d", boom=True)), SfxHolder(SfxOrtSess()))
+    src = inspect.getsource(cthc.cthc_run)
+    fin = src[src.rindex("finally:"):] if "finally:" in src else ""
+    # 批量回落：两个 track 才走批量子会话分支，infer_batch 必炸 → 回落前 close
+    batch = SfxBatchBoom()
+    tracker = htt.HttTracker(htt.htt_stub_det(boxes[:2], [0.9, 0.8]), pose, thr, geom,
+                             batch_pose=batch)
+    tracker.tracks = [sfx_seed_track(pose, thr, geom, img, boxes[0]),
+                      dict(sfx_seed_track(pose, thr, geom, img, boxes[1]), id=2)]
+    tracker.last_detect = 10 ** 6
+    rec = tracker.frame(img, "sfxT8Release")
+    return {"engineClosed": eng.closed, "detClosed": det_sess.closed,
+            "poseClosed": pose_sess.closed, "both": both,
+            "ortNoClose": ort, "boomSurvived": boom,
+            "finallyCallsRelease": "cthc_release(engine, det, pose)" in fin,
+            "finallyReleasesCap": "cap.release()" in fin,
+            "batchClosed": batch.closed, "batchDropped": tracker.batch_pose is None,
+            "batchReason": (rec["batch"]["reason"] or "")[:80],
+            "pass": (both["engine"] and both["det"] and both["pose"] and not both["errors"]
+                     and not ort["errors"] and not ort["det"] and not ort["pose"]
+                     and len(boom["errors"]) == 2 and not boom["engine"]
+                     and "cthc_release(engine, det, pose)" in fin and "cap.release()" in fin
+                     and batch.closed == 1 and tracker.batch_pose is None
+                     and "batch boom" in (rec["batch"]["reason"] or ""))}
+
+
+def sfx_case_t8_run_contract():
+    """f2（T8.2）：run() 先校验 feed 键名与 output_names，两项都不许触发前向（假 session，无 GPU）。"""
+
+    def make():
+        held = object.__new__(tb.TRTSession)
+        held.engine_path, held._closed = "<fake>", False
+        inp = {"name": "input", "dtype": "float32", "count": 2}
+        x, y = {"name": "simcc_x"}, {"name": "simcc_y"}
+        held.inp, held.outs = inp, [x, y]
+        held.input_name = "input"
+        held.by_name = {"input": inp, "simcc_x": x, "simcc_y": y}
+        held.output_names = ["simcc_x", "simcc_y"]
+        calls = []
+        held.forward = lambda tensor: (calls.append(int(tensor.size)), [
+            np.full((1, 2), 1.0, "float32"), np.full((1, 2), 2.0, "float32")])[1]
+        return held, calls
+
+    def call(names, feed):
+        held, calls = make()
+        try:
+            got = [round(float(o.ravel()[0]), 3) for o in held.run(names, feed)]
+            err = None
+        except Exception as exc:                         # noqa: BLE001 - 原文上报
+            got, err = None, "%s: %s" % (type(exc).__name__, str(exc)[:80])
+        return {"out": got, "err": err, "forwardCalls": len(calls)}
+
+    def legacy(names, feed):
+        """修复前的 run()：先 forward 再校验（同一假 session 上做 A/B）。"""
+        held, calls = make()
+        try:
+            outs = held.forward(next(iter(feed.values())))
+            got = [round(float(outs[i].ravel()[0]), 3) for i in held._resolve_outputs(names)]
+            err = None
+        except Exception as exc:                         # noqa: BLE001
+            got, err = None, "%s: %s" % (type(exc).__name__, str(exc)[:80])
+        return {"out": got, "err": err, "forwardCalls": len(calls)}
+
+    ok = {"input": np.zeros((2,), "float32")}
+    now = {"good": call(None, ok), "orderYx": call(["simcc_y", "simcc_x"], ok),
+           "badInputName": call(None, {"nope": np.zeros((2,), "float32")}),
+           "badOutputName": call(["simcc_x", "nope"], ok),
+           "outputAsInput": call(None, {"simcc_x": np.zeros((2,), "float32")})}
+    before = {"badInputName": legacy(None, {"nope": np.zeros((2,), "float32")}),
+              "badOutputName": legacy(["simcc_x", "nope"], ok)}
+    return {"now": now, "legacy": before,
+            "pass": (now["good"]["out"] == [1.0, 2.0] and now["good"]["forwardCalls"] == 1
+                     and now["orderYx"]["out"] == [2.0, 1.0] and now["orderYx"]["forwardCalls"] == 1
+                     and now["badInputName"]["out"] is None
+                     and now["badInputName"]["err"].startswith("ValueError")
+                     and now["badInputName"]["forwardCalls"] == 0
+                     and now["badOutputName"]["out"] is None
+                     and now["badOutputName"]["err"].startswith("ValueError")
+                     and now["badOutputName"]["forwardCalls"] == 0
+                     and now["outputAsInput"]["forwardCalls"] == 0
+                     and before["badInputName"]["forwardCalls"] == 1
+                     and before["badOutputName"]["forwardCalls"] == 1)}
+
+
+def sfx_case_t8_forward_sync():
+    """f3（T8.3）：末段 cudaDeviceSynchronize 只在 PERF_ON（分段计时）时执行（假 cuda，无 GPU）。"""
+
+    class SfxCuda:
+        def __init__(self):
+            self.copies, self.sync = 0, 0
+
+        def cudaMemcpy(self, dst, src, n, kind):          # noqa: ARG002 - 只计数
+            self.copies += 1
+            return 0
+
+        def cudaDeviceSynchronize(self):
+            self.sync += 1
+            return 0
+
+    def run(perf_on):
+        held = object.__new__(tb.TRTSession)
+        held.engine_path, held._closed = "<fake>", False
+        held.cuda = SfxCuda()
+        held.reuse_out, held.hostAlloc = False, 0
+        held.inp = {"name": "input", "dtype": "float32", "count": 4, "ptr": 1}
+        held.outs = [{"name": "o", "dtype": "float32", "count": 2, "shape": (1, 2),
+                      "nbytes": 8, "ptr": 2}]
+        held._out_raw, held._out_f32 = [], []
+        held.perf = {"h2d_ms": 0.0, "h2dBytes": 0, "forwardCalls": 0, "exec_ms": 0.0,
+                     "d2h_ms": 0.0, "d2hBytes": 0, "sync_ms": 0.0, "hostAlloc": 0}
+        held._launch = lambda stream: "execute_async_v3"
+        saved = tb.perf_enable(perf_on)
+        try:
+            outs = held.forward(np.zeros((4,), "float32"))
+        finally:
+            tb.perf_enable(saved)
+        return {"sync": held.cuda.sync, "copies": held.cuda.copies,
+                "outShape": list(outs[0].shape), "perf": dict(held.perf), "perfOn": bool(perf_on)}
+
+    off, on = run(False), run(True)
+    return {"perfOff": off, "perfOn": on,
+            "pass": (off["sync"] == 0 and off["copies"] == 2 and off["outShape"] == [1, 2]
+                     and on["sync"] == 2 and on["copies"] == 2 and on["outShape"] == [1, 2]
+                     and on["perf"]["forwardCalls"] == 1 and off["perf"]["forwardCalls"] == 0)}
+
+
+def sfx_case_t9_rot_tile():
+    """f4（T9）：rot_tile 的真值框必须落在实际旋转后的像素上（纯黑底 + 非对称白矩形，最大边差 ≤2px）。"""
+    tile = np.zeros((240, 320, 3), "uint8")
+    box = [60.0, 40.0, 220.0, 120.0]                     # 宽 160 > 高 80，且中心偏离 tile 中心
+    tile[int(box[1]):int(box[3]), int(box[0]):int(box[2])] = 255
+    out, rbox = hd2.rot_tile(tile, box, 20)
+    thrc = (hd2.DET_PAD + 255) // 2                      # 底色 DET_PAD 与白矩形之间的中点
+    ys, xs = np.where(out.max(axis=2) > thrc)
+    px = [float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())]
+    diff = max(abs(a - b) for a, b in zip(rbox, px))
+    # 修复前（a = +angle）的真值框：同一 tile/ box，只把点变换换成顺时针，供 A/B 取证
+    a_old = np.deg2rad(20)
+    rot = np.array([[np.cos(a_old), -np.sin(a_old)], [np.sin(a_old), np.cos(a_old)]])
+    h, w = tile.shape[:2]
+    nw, nh = out.shape[1], out.shape[0]
+    pts = np.array([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]])
+    pts = (pts - np.array([w / 2.0, h / 2.0])) @ rot.T + np.array([nw / 2.0, nh / 2.0])
+    legacy = [round(float(pts[:, 0].min()), 2), round(float(pts[:, 1].min()), 2),
+              round(float(pts[:, 0].max()), 2), round(float(pts[:, 1].max()), 2)]
+    legacy_diff = round(max(abs(a - b) for a, b in zip(legacy, px)), 2)
+    return {"angle": 20, "tileSize": [w, h], "rotatedSize": [nw, nh], "box": box,
+            "truthBox": [round(v, 2) for v in rbox], "pixelBox": [round(v, 2) for v in px],
+            "maxEdgeDiffPx": round(diff, 2), "legacyBox": legacy,
+            "legacyMaxEdgeDiffPx": legacy_diff,
+            "pass": diff <= 2.0 and legacy_diff > 5.0}
+
+
+def sfx_case_t10_counts(pose, thr, geom, img, box):
+    """f5（T10）：三处计数偏差——full 窗口耗时、taken 预去重的 keepReason、reactivate。"""
+
+    def det_ms_case():
+        tracker = htt.HttTracker(SfxTickDet([box], [0.9], full_ms=5.0, local_ms=3.0),
+                                 SfxFirstPoseFails(pose), thr, geom, batch_pose=False)
+        tracker.tracks = [sfx_seed_track(pose, thr, geom, img, box, misses=1)]
+        tracker.last_detect = -(10 ** 6)
+        rec = tracker.frame(img, "sfxT10DetMs")
+        wins = {w["window"]: w for w in rec["diagnostics"]["windows"]}
+        local = [w for k, w in wins.items() if k.startswith("local#")]
+        local_ms = round(sum(float(w.get("det_ms") or 0.0) for w in local), 3)
+        full_ms = float((wins.get("full") or {}).get("det_ms") or 0.0)
+        return {"windowKeys": list(wins), "fullDetMs": full_ms, "localDetMs": local_ms,
+                "frameDetMs": rec["det_ms"], "legacyFullDetMs": round(local_ms + full_ms, 3),
+                "pass": (full_ms == 5.0 and local_ms == 3.0 and rec["det_ms"] == 8.0)}
+
+    def keep_reason_case():
+        tracker = htt.HttTracker(htt.htt_stub_det([box], [0.9]), pose, thr, geom, batch_pose=False)
+        tracker.tracks = [sfx_seed_track(pose, thr, geom, img, box)]
+        tracker.last_detect = -(10 ** 6)
+        saved = htt.htt_track_linkable
+        try:                                             # 白盒：只验「命中 taken 分支时必须记一笔」
+            htt.htt_track_linkable = lambda tr: False
+            rec = tracker.frame(img, "sfxT10KeepReason")
+        finally:
+            htt.htt_track_linkable = saved
+        wins = rec["diagnostics"]["windows"]
+        cands = [c for w in wins for c in (w.get("cands") or [])]
+        hit = [c for c in cands if c.get("stage") == "dedupe_pre_pose"]
+        win_gate = [int((w.get("dedupeKeepReason") or {}).get("gate") or 0) for w in wins]
+        return {"stages": [c.get("stage") for c in cands],
+                "candKeepReason": [c.get("dedupe_keep_reason") for c in hit],
+                "counterGate": int(tracker.counters["dedupeKeepReason"].get("gate") or 0),
+                "windowGate": win_gate,
+                "pass": (len(hit) == 1 and hit[0].get("dedupe_keep_reason") == "gate"
+                         and int(tracker.counters["dedupeKeepReason"].get("gate") or 0) == 1
+                         and sum(win_gate) == 1)}
+
+    def reactivate_case(kps_score):
+        h, w = img.shape[:2]
+        side = min(h, w) * 0.30                          # 画面中心的小框：1.4× 裁剪后仍整幅在画内
+        cbox = [w / 2 - side / 2, h / 2 - side / 2, w / 2 + side / 2, h / 2 + side / 2]
+        tracker = htt.HttTracker(htt.htt_stub_det([cbox], [0.9]), SfxSynthPose(score=kps_score),
+                                 thr, geom, batch_pose=False)
+        tracker.tracks = [{"id": 1, "bbox": [float(v) for v in cbox], "hits": 3, "misses": 1,
+                           "kps21": sfx_box_kps(cbox), "kpsStrong": 21, "kpsScoreMean": 0.9,
+                           "kpsMin": 0.9, "handedness": {"label": "left"}, "detScore": 0.9,
+                           "source": "detect", "pose_ms": 0.0, "bornAt": 0}]
+        tracker.last_detect = 10 ** 6                    # 只走 track pose 分支，不触发检测
+        tracker.last_lost_full = 10 ** 6                 # 连「丢失兜底全帧」也不触发
+        rec = tracker.frame(img, "sfxT10Reactivate")
+        row = (rec["diagnostics"]["tracks"] or [{}])[0]
+        return {"counters": int(tracker.counters["reactivate"]), "accepted": row.get("accepted"),
+                "geomFrozen": row.get("geomFrozen"), "kfRollback": row.get("kfRollback"),
+                "kpsScoreMean": row.get("kpsScoreMean"), "detectRan": rec["detectRan"],
+                "dropReason": (row.get("dropReason") or "")[:90]}
+
+    high, low = reactivate_case(0.92), reactivate_case(0.25)
+    full_det, keep = det_ms_case(), keep_reason_case()
+    return {"fullWindow": full_det, "keepReason": keep,
+            "reactivateHighConf": high, "reactivateLowConf": low,
+            "pass": (full_det["pass"] and keep["pass"]
+                     and high["accepted"] is True and high["counters"] == 1
+                     and not high["geomFrozen"] and high["detectRan"] is False
+                     and low["accepted"] is True and low["geomFrozen"] is True
+                     and low["counters"] == 0 and low["kfRollback"] is True)}
+
+
+def sfx_case_t11_docs():
+    """f6（T11）：README 与 cthc_notes/模块 docstring 的现行实现描述与 hand_track_two 常量一致。"""
+    notes = "\n".join(cthc.cthc_notes("track", "trt"))
+    doc = cthc.__doc__ or ""
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as fh:
+        readme = fh.read()
+    miss_want = "prune 阈值 %d 帧" % htt.MISS_KILL
+    pad_want = "track 更新 %.2f" % htt.TRACK_PAD
+    checks = {
+        "missKill": htt.MISS_KILL == 30,
+        "notesMissKill": miss_want in notes,
+        "docMissKill": miss_want in doc and "prune 阈值 6 帧" not in doc,
+        "readmeMissKill": "prune 阈值 30 帧" in readme,
+        "notesKf": "8 维" in notes and "先验框" in notes,
+        "docKf": "8 维" in doc and "局部" in doc,
+        "notesRescuePad": ("×%.1f" % htt.RELOCALIZE_PAD) in notes,
+        "notesTrackPad": pad_want in notes,
+        "notesDedupeOrder": "gate > kps > det > area" in notes,
+        "docDedupeOrder": "gate > kps > det > area" in doc,
+        "readmeDedupeOrder": "gate > kps > det > area" in readme,
+        "readmeNoOldDedupe": "只留面积大的；" not in readme,
+        "readmeKnownLimit": ("每 60 帧约 1 帧多出一只「假手」" in readme
+                            and "no_fake_hand_clean" in readme
+                            and "kps 包含度仅 0.036" in readme
+                            and "0.47–0.61" in readme and "0.17–0.21" in readme),
+        "readmeMissKillText": "连续 30 帧" in readme,
+    }
+    return {"missKill": htt.MISS_KILL, "relocalizePad": htt.RELOCALIZE_PAD,
+            "trackPad": htt.TRACK_PAD, "checks": checks, "notes": notes,
+            "pass": all(checks.values())}
+
+
 def main():
     trt_register_dll()
     os.makedirs(SFX_DEV, exist_ok=True)
@@ -1129,6 +1477,16 @@ def main():
         res["cases"]["e1_t5_vote_tie"] = sfx_case_t5_vote_tie()
         res["cases"]["e2_t6_angle_conf"] = sfx_case_t6_handedness_angle_conf()
         res["cases"]["e3_t7_gate_parity"] = sfx_case_t7_gate_parity(thr, geom)
+        f1_boxes = list(boxes[:2]) + [[700.0, 150.0, 1020.0, 560.0], [200.0, 150.0, 520.0, 560.0]]
+        res["cases"]["f1_t8_release"] = sfx_case_t8_release(pose, thr, geom, img, f1_boxes)
+        res["cases"]["f2_t8_run_contract"] = sfx_case_t8_run_contract()
+        res["cases"]["f3_t8_forward_sync"] = sfx_case_t8_forward_sync()
+        res["cases"]["f4_t9_rot_tile"] = sfx_case_t9_rot_tile()
+        res["cases"]["f6_t11_docs"] = sfx_case_t11_docs()
+        if len(boxes) >= 1:
+            res["cases"]["f5_t10_counts"] = sfx_case_t10_counts(pose, thr, geom, img, boxes[0])
+        else:
+            res["errors"].append("夹具上没检出任何手框，f5 无法构造")
         if len(boxes) >= 1:
             res["cases"]["c5_handedness"] = sfx_case_handedness(pose, thr, geom, img, boxes[0])
         if len(boxes) >= 2:
