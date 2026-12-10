@@ -495,22 +495,26 @@ def compute_metrics(kps):
     return out
 
 
-# —— 解剖学闸门：硬条件 + 几何比值（弱证据） ——
-# 硬条件（必须满足）：kpsScoreMean ≥ 0.30、21 点全部落在画面内并留 5% 余量、bbox 面积占比在
-# [min_area_ratio, max_area_ratio]。几何比值 chainOverPalm / tipSpreadOverPalm 降级为**弱证据**：只有
-# 低置信（kpsScoreMean < GATE_WEAK_GEO_SCORE）时才参与否决，高置信手一律不看这两项。
-# 设计依据：这套几何闸门原本用于「整帧喂 Top-Down 模型时事后识别幻觉手」；双手栈里 pose 只跑在检测器
-# 给的框或 track 的框上，幻觉手来源消失，故比值不能再当硬门槛。
-GATE_MIN_SCORE_DEFAULT = 0.485    # 框级置信度 = 21 点峰值均值（本模型无 bbox head），与 config.detect_min_score 对齐
-GATE_KPS_MIN_DEFAULT = 0.3        # 单点最低峰值，与 config.kps_min_score 对齐
+# —— 解剖学闸门：**单一硬地板** + 弱证据 ——
+# 硬条件只有三条（GATE_HARD_RULES）：kpsScoreMean ≥ geom["weak_min_score"]（config，缺省 0.30）、
+# 21 点全部落在画面内并留 5% 余量、bbox 面积占比在 [min_area_ratio, max_area_ratio]。
+# 其余全部是**弱证据**（GATE_WEAK_RULES）：bboxScore 与两条几何比值 chainOverPalm / tipSpreadOverPalm
+# 只在低置信（kpsScoreMean < GATE_WEAK_GEO_SCORE 0.45）时才参与否决，高置信手一律不看它们。
+# 为什么把 bboxScore 从硬否决里摘掉：真机 27 次 drop 的原因串是「bboxScore 0.1151/0.1244/0.1047 < 0.48;
+# kpsScoreMin 0.0」，握拳/运动模糊时 21 点 SimCC 分数本来就会掉，用 0.48 当硬门槛等于要求「手必须张开
+# 且不动」。注意 bboxScore 与 kpsScoreMean 在本模型里是**同一个数**（无 bbox head，框级置信度就是 21 点
+# 峰值均值），所以软/硬的差别只体现在「0.25 弱证据 vs 0.30 硬地板」这条窄带里，真正决定去留的是硬地板。
+GATE_MIN_SCORE_DEFAULT = 0.485    # 只作 info 记录（config.detect_min_score），不再是否决条件
+GATE_KPS_MIN_DEFAULT = 0.3        # 只作 info 记录（config.kps_min_score），不再是否决条件
 GATE_STRONG = 0.3
-GATE_KPS_MEAN_MIN = 0.30         # 硬条件：21 点峰值均值（同 hand_detect_two.GATE_KPS_MEAN）
+GATE_KPS_MEAN_MIN = 0.30         # 硬地板的缺省值；实际取值是 geom["weak_min_score"]
 # 硬条件：21 点必须落在画面内，边上留 5% 画面尺寸的越界容差（贴边/半只手出画是真实现象，
 # .dev/fixtures/hand_two_edges_1280x720.png 的双手就压着边框）；越出容差的点只可能来自幻觉手。
 GATE_FRAME_MARGIN = 0.05
-GATE_WEAK_GEO_SCORE = 0.45       # 低于它才让几何比值参与否决
+GATE_WEAK_GEO_SCORE = 0.45       # kpsScoreMean 低于它，弱证据（bboxScore/几何比值）才参与否决
 GATE_WEAK_CHAIN_RANGE = (0.25, 1.60)   # 弱证据：中指链长 / 掌尺度
 GATE_WEAK_TIP_SPREAD = 0.25            # 弱证据缺省：指尖最大间距 / 掌尺度（config.min_tip_spread 覆盖它）
+GATE_WEAK_BBOX_SCORE = 0.25            # 弱证据：bboxScore 下限（原 0.48 硬否决已废，见上方注释）
 # 几何 / 弱手阈值改为 py/config.json 驱动（缺省值 = 原常量）：
 #   min_area_ratio 0.005 / max_area_ratio 0.60：真手 6.46%(33) ~ 34.53%(1402)，空场景帧 2.25%，
 #     sunglasses 0.0%（21 点共线成一条竖线、宽度 0）→ 下限只用于挡退化框，不抬高。
@@ -522,7 +526,11 @@ GATE_WEAK_TIP_SPREAD = 0.25            # 弱证据缺省：指尖最大间距 / 
 #     kpsScoreMean < GATE_WEAK_GEO_SCORE(0.45) 的低置信分支参与否决，0.25 才是这条分支的实测口径。
 GATE_GEOM_DEFAULT = {"min_area_ratio": 0.005, "max_area_ratio": 0.60,
                      "min_tip_spread": GATE_WEAK_TIP_SPREAD, "weak_min_score": 0.30}
-GATE_SOFT_RULES = ("bboxScore", "kpsScoreMin")   # 只挡分数的软闸门；其余规则都是硬条件或弱证据
+# 规则分档（gate_rules 的 kind）：hard = 硬否决（唯一一组）；weak = 弱证据（低置信才否决）；
+# info = 只记录不否决（检测器的框级分数门槛在这里已经不参与去留，但保留以便与旧报告对齐）。
+GATE_HARD_RULES = ("kpsScoreMean", "kpsOutsideFrame", "areaOverFrame")
+GATE_WEAK_RULES = ("bboxScore", "chainOverPalm", "tipSpreadOverPalm")
+GATE_SOFT_RULES = ("kpsScoreMin",)               # 旧称「软闸门」，现在只作 info
 GATE_RULE_NAMES = ("bboxScore", "kpsScoreMin", "kpsScoreMean", "kpsOutsideFrame",
                    "areaOverFrame", "chainOverPalm", "tipSpreadOverPalm")
 GATE_GEOM_KEYS = tuple(GATE_GEOM_DEFAULT)
@@ -567,8 +575,12 @@ def gate_metrics(kps, frame_w, frame_h):
 
 
 def gate_rules(m, min_score, kps_min, geom=None, overrides=None):
-    """逐条规则求值：返回 [{"rule", "kind", "detail"}]，kind ∈ soft / hard / weak(几何弱证据)。
+    """逐条规则求值：返回 [{"rule", "kind", "detail"}]，kind ∈ hard / weak / info。
 
+    硬条件只有三条（GATE_HARD_RULES）：kpsScoreMean ≥ geom["weak_min_score"]、21 点在画内（5% 余量）、
+    面积占比区间。弱证据三条（GATE_WEAK_RULES：bboxScore / chainOverPalm / tipSpreadOverPalm）只在
+    kpsScoreMean < GATE_WEAK_GEO_SCORE(0.45) 时参与否决。kpsScoreMin 只作 info 记录，不再否决
+    （真机握拳/模糊时单点分数会掉到 0.0，拿它否决等于拒绝一切非张开手）。
     每条否决都带具体规则名（GATE_RULE_NAMES 之一），便于排障时按规则定位。
     """
     g = geom or gate_config(overrides=overrides)
@@ -577,13 +589,11 @@ def gate_rules(m, min_score, kps_min, geom=None, overrides=None):
     def hit(rule, kind, detail):
         hits.append({"rule": rule, "kind": kind, "detail": detail})
 
-    if m["bboxScore"] < float(min_score):
-        hit("bboxScore", "soft", "bboxScore %.4f < %.2f" % (m["bboxScore"], float(min_score)))
-    if m["kpsScoreMin"] < float(kps_min):
-        hit("kpsScoreMin", "soft", "kpsScoreMin %.4f < %.2f" % (m["kpsScoreMin"], float(kps_min)))
-    if m["kpsScoreMean"] < GATE_KPS_MEAN_MIN:
+    kps_mean_min = float(g["weak_min_score"])
+    low_conf = m["kpsScoreMean"] < GATE_WEAK_GEO_SCORE
+    if m["kpsScoreMean"] < kps_mean_min:
         hit("kpsScoreMean", "hard",
-            "kpsScoreMean %.4f < %.2f" % (m["kpsScoreMean"], GATE_KPS_MEAN_MIN))
+            "kpsScoreMean %.4f < %.2f" % (m["kpsScoreMean"], kps_mean_min))
     if not m.get("kpsInsideMargin", True):
         mx, my = (m.get("frameMarginPx") or [0.0, 0.0])[:2]
         hit("kpsOutsideFrame", "hard",
@@ -593,7 +603,11 @@ def gate_rules(m, min_score, kps_min, geom=None, overrides=None):
     if not am <= m["areaOverFrame"] <= ax:
         hit("areaOverFrame", "hard",
             "areaOverFrame %.6f not in [%.3f,%.2f]" % (m["areaOverFrame"], am, ax))
-    if m["kpsScoreMean"] < GATE_WEAK_GEO_SCORE:      # 只有低置信手才看几何比值
+    if low_conf:                                     # 弱证据：只有低置信手才看
+        if m["bboxScore"] < GATE_WEAK_BBOX_SCORE:
+            hit("bboxScore", "weak",
+                "bboxScore %.4f < %.2f（低置信 %.4f < %.2f 才否决）"
+                % (m["bboxScore"], GATE_WEAK_BBOX_SCORE, m["kpsScoreMean"], GATE_WEAK_GEO_SCORE))
         lo, hi = GATE_WEAK_CHAIN_RANGE
         if not lo <= m["chainOverPalm"] <= hi:
             hit("chainOverPalm", "weak",
@@ -604,12 +618,17 @@ def gate_rules(m, min_score, kps_min, geom=None, overrides=None):
                 "tipSpreadOverPalm %.4f < %.2f（低置信 %.4f < %.2f 才否决）"
                 % (m["tipSpreadOverPalm"], float(g["min_tip_spread"]),
                    m["kpsScoreMean"], GATE_WEAK_GEO_SCORE))
+    if m["bboxScore"] < float(min_score) or m["kpsScoreMin"] < float(kps_min):
+        hit("kpsScoreMin", "info",
+            "info: bboxScore %.4f / kpsScoreMin %.4f 低于检测器口径 %.3f/%.2f（不再否决）"
+            % (m["bboxScore"], m["kpsScoreMin"], float(min_score), float(kps_min)))
     return hits
 
 
 def gate_reasons(m, min_score, kps_min, geom=None, overrides=None):
-    """返回未通过条件的文本列表；空列表 = 通过。文本以规则名开头。"""
-    return [h["detail"] for h in gate_rules(m, min_score, kps_min, geom, overrides)]
+    """返回否决条件（hard + weak）的文本列表；空列表 = 通过。info 规则不进这里。"""
+    return [h["detail"] for h in gate_rules(m, min_score, kps_min, geom, overrides)
+            if h["kind"] in ("hard", "weak")]
 
 
 def gate_overrides_norm(overrides):
@@ -676,31 +695,28 @@ def gate_config(config_path=None, overrides=None):
 
 
 def gate_verdict(m, min_score, kps_min, geom=None, overrides=None):
-    """分级闸门：硬条件（kpsScoreMean / 画面余量 / 面积）与低置信几何异常一律丢弃；
-    仅分数不足（bboxScore / kpsScoreMin）但框级分数达 weak_min_score 的手保留为弱手。
+    """单一硬地板的闸门：任一 hard 规则失败、或低置信时任一 weak 证据失败 → 丢弃；否则保留。
 
     返回 {"bad", "soft", "hard", "weak", "drop", "rules", "softRules", "hardRules", "weakRules"}：
-    bad/soft/hard 是与旧口径兼容的文本列表（文本以规则名开头），rules 系列是**规则名**列表，
-    按 soft（只挡分数）/ hard（硬条件）/ weak（几何比值弱证据，仅低置信手参与）分类，便于排障。
-    弱手要求没有任何硬条件或弱证据失败，因此不会与「几何异常」混淆。
+    drop 只由 hard ∪ weak 决定（info 规则不影响去留）；bad = hard + weak 的文本列表（排障用）；
+    rules 系列是**规则名**列表，按 hard（硬否决）/ weak（弱证据，仅低置信手参与）/ soft（info）分类。
+    weak 布尔是「低置信但过闸门」的档位标记，不再表示保留为弱手——去留只看 drop。
     """
     g = geom or gate_config(overrides=overrides)
     hits = gate_rules(m, min_score, kps_min, g)
-    bad = [h["detail"] for h in hits]
-    soft = [h["detail"] for h in hits if h["kind"] == "soft"]
-    hard = [h["detail"] for h in hits if h["kind"] == "hard"]
+    hard_hits = [h for h in hits if h["kind"] == "hard"]
     weak_hits = [h for h in hits if h["kind"] == "weak"]
-    verdict = {"bad": bad, "soft": soft, "hard": hard,
-               "rules": [h["rule"] for h in hits],
-               "softRules": [h["rule"] for h in hits if h["kind"] == "soft"],
-               "hardRules": [h["rule"] for h in hits if h["kind"] == "hard"],
-               "weakRules": [h["rule"] for h in weak_hits], "weak": False, "drop": False}
-    if not hits:
-        return verdict
-    keep_weak = (bool(soft) and not hard and not weak_hits
-                 and m["bboxScore"] >= float(g["weak_min_score"]))
-    verdict["weak"] = bool(keep_weak)
-    verdict["drop"] = not keep_weak
+    info_hits = [h for h in hits if h["kind"] == "info"]
+    veto = hard_hits + weak_hits
+    verdict = {"bad": [h["detail"] for h in veto],
+               "soft": [h["detail"] for h in info_hits],
+               "hard": [h["detail"] for h in hard_hits],
+               "rules": [h["rule"] for h in veto],
+               "softRules": [h["rule"] for h in info_hits],
+               "hardRules": [h["rule"] for h in hard_hits],
+               "weakRules": [h["rule"] for h in weak_hits],
+               "weak": False, "drop": bool(veto)}
+    verdict["weak"] = (not veto) and m["kpsScoreMean"] < GATE_WEAK_GEO_SCORE
     return verdict
 
 

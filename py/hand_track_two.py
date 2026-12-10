@@ -5,9 +5,11 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
 不在 top-2（真机真实手 0.17~0.51，伪框更高），逐帧靠检测器找两只手这条路本身不可靠。本模块换架构：
 
 ① 主路径 Track-by-Pose：最多 2 个 track（bbox / hits 连续命中 / misses 连续丢失）。每帧对每个 track 用
-   **KF 先验框**（见 ⑧）× TRACK_PAD(1.25，= mmpose 官方 padding) 裁剪 → 现有 RTMPose fp16 引擎 → 21 点
-   闸门（口径与 hand_detect_two 完全一致：detect_image.gate_metrics/gate_verdict + kpsScoreMean≥0.30）→
-   过闸门就更新 track（kps + bbox = 21 点包围盒外扩 1.10 + KF 观测更新），**不跑检测器**。
+   **KF 先验框**（见 ⑧）× TRACK_PAD(1.25，= mmpose 官方 padding，正常帧严格 1.25，丢失期按
+   min(1.25+0.15*misses, 2.5) 单调放大) 裁剪 → 现有 RTMPose fp16 引擎 → 21 点闸门（口径与
+   hand_detect_two 完全一致：detect_image.gate_metrics/gate_verdict 的**单一硬地板**
+   kpsScoreMean ≥ config.weak_min_score）→
+   过闸门就更新 track（kps + bbox = 21 点包围盒 + KF 观测更新），**不跑检测器**。
 ② Detect-on-Demand（多档 + 冷却）：(a) 一个 track 都没有 → **每帧都跑**（不受冷却与定期限制），直到
    产出第一个 track（真机复跑 frames_track_count={0:5}，启动期 5 帧空窗就是这条缺的）；(b) 有效 track
    （misses<MISS_DETECT）数 < 2 → 触发，但距上次检测 ≥ DET_COOLDOWN(3) 帧才试（最多每 3 帧补一次缺的
@@ -24,11 +26,13 @@ drop_reasons 里「本窗口 pose 用尽」438 次、hit_mode_counts 50/50 全 h
    廉价几何预筛（面积占比 0.0008~max_area_ratio、宽高比 0.35~2.5；面积与最长边两条**同时**越界才拒——
    真机复跑里 maxSide 35~52px（短边 720 的 4.9%~7.2%）被旧的单条 8% 判据拒了 60+ 次，而面积占比是正常
    量级；两条判据各自的命中次数分别记在 pregate.side / pregate.area）的候选才送 pose；按**面积降序**
-   （真手更像大框，不是按分数）只验前 CAND_VERIFY_MAX(12) 个；全帧 pose 次数上限 POSE_CAP_FRAME(8)
-   （含跟踪用掉的）。候选裁剪外扩用 CAND_PAD(1.6) 而不是跟踪的 TRACK_PAD(1.25)：真机
+   （真手更像大框，不是按分数）只验前 CAND_VERIFY_MAX(4) 个；全帧 pose 次数上限 POSE_CAP_FRAME(4)
+   （= 2 个 track + 2 个救援/新候选；含跟踪用掉的）。送 pose **之前**先按框 IoU ≥ IOU_PREDEDUPE(0.5)
+   去掉同一只手的重复框（真机「同手重复框」52 次说明旧版去重发生在 pose 之后，预算全烧在重复框上）。
+   候选裁剪外扩用 CAND_PAD(1.6) 而不是跟踪的 TRACK_PAD(1.25)：真机
    detected_but_pose_gate 9 次的候选大多是小框，1.25 倍只留极窄上下文、pose 容易掉分；每个没过闸门的
    候选都把「bbox 面积 / 宽高比 / 裁剪后再检测的 kpsScoreMean / cropRect」记进 diagnostics.poseGate。
-   每个候选「在哪一步被丢」（score / pregate / dedupe /
+   每个候选「在哪一步被丢」（score / pregate / dedupe / dedupe_pre_pose /
    pose_cap / gate / full / dedupe_post / area_trunc / linked）都记进 diagnostics。
 ④ 同手去重（真机单手场景两个嵌套框被同时接受、track_frames=0 的根因）：IoU ≥ IOU_DEDUPE(0.30) 或
    小框被大框覆盖 ≥ CONTAIN_DEDUPE(0.80) 即判为同一只手、只留面积大的那个。**接受前**跑一次（省掉小框
@@ -121,11 +125,14 @@ KF_STD_WEIGHT_VELOCITY = 1.0 / 160     # 速度 std = (1/160) × height
 KF_AREA_STD_POSITION = 1e-2            # 面积项过程噪声（ByteTrack predict 的 a 项）
 KF_AREA_STD_PROJECT = 1e-1             # 面积项观测噪声（ByteTrack project 的 a 项）
 KF_AREA_STD_VELOCITY = 1e-5            # 面积速度项（ByteTrack 的 a 速度项）
-# track crop 外扩倍数 = mmpose GetBBoxCenterScale 的 padding 1.25（正常帧）；丢失期间按
-# htt_track_pad() 随丢失帧数线性放大到 LOST_PAD_MAX。
+# track crop 外扩倍数 = mmpose GetBBoxCenterScale 的 padding 1.25（正常帧，**严格 1.25**）；丢失期间按
+# htt_track_pad() 单调放大到 LOST_PAD_MAX。尺度口径只有这一处：KF 先验框 ×1.25，不再在它之上叠加第二层
+# grow（旧版 BBOX_GROW 1.15 叠在 1.25 上 → 真实裁剪窗 1.4375，日志口径「1.2」比标称更紧，是握拳/模糊
+# 掉手的一个原因）。
 TRACK_PAD = 1.25
 LOST_PAD_MAX = 2.5              # 丢失期间 crop 外扩上限（对齐 mmpose 官方 1.25 的 2 倍档）
-LOST_PAD_GROW_FRAMES = 10       # misses 1→10 帧内从 1.25 线性涨到 2.5，之后封顶
+LOST_PAD_SLOPE = 0.15           # 丢失期每帧放大 0.15：pad = min(1.25 + 0.15*lost_frames, 2.5)
+LOST_PAD_GROW_FRAMES = int(math.ceil((LOST_PAD_MAX - TRACK_PAD) / LOST_PAD_SLOPE))   # 触顶所需丢失帧数（9）
 # 检测器**新候选**验证时的裁剪外扩：比跟踪用的 1.25 松一档。真机 detected_but_pose_gate 的候选多是
 # 「手+手指尖刚好贴边」的小框，1.25 倍裁出来只剩极窄上下文，21 点分数掉到 0.30 以下；1.6 倍留出更多
 # 手腕/边缘上下文。跟踪更新仍用 1.25（track bbox 已由 21 点包围盒收敛，放大反而让手变小、分数下降）。
@@ -140,19 +147,22 @@ BATCH_POSE = True               # 总开关：动态引擎缺失/pose 不是真 
 BATCH_PREPROCESS = "pil"
 BATCH_POSE_MAX = 2              # = MAX_TRACKS：动态引擎的 optimization profile 是 1/4/4，B=2 在范围内
 DYN_ENGINE = os.path.join(HERE, "engines", "end2end_fp16_dyn.engine")   # 动态 batch fp16（1.41/1.54/1.84ms）
-# pose 成功后的 track bbox = 21 点包围盒 × BBOX_GROW（比关键点略松一圈，避免裁掉手掌外缘）。
-# 新建 track 时**不**用 21 点包围盒，而是沿用刚验过的检测框：否则首帧 track 会用一个比验证时更紧的
-# 窗口重跑 pose，实测 21 点强点数会从 21 掉到 19~20（.dev/hand_track_two_report.json 单手段）。
-# 1.10→1.15：ROI 外扩常数改成 mmpose 官方 1.25（见 TRACK_PAD）后，裁剪窗总尺度 grow×pad 从
-# 1.10×1.3=1.43 变成 1.15×1.25=1.4375，与改动前等价；否则窗口紧 4%，两个夹具各掉 1 个强点
-# （py/smoke_two_hand.py 的 21 点判据是硬回归，实测 1.10×1.25 下 framesWith2 的 21 点全强不成立）。
-BBOX_GROW = 1.15
+# pose 成功后的 track bbox = 21 点包围盒 × BBOX_GROW。
+# **BBOX_GROW = 1.0**：ROI 尺度只允许一份（TRACK_PAD 1.25）。旧版 1.15 叠在 1.25 上等于把真手裁得比
+# mmpose 默认 padding 更松、同时让「日志里的 1.25」名不副实；现在正常帧 ROI = 21 点框 × 1.25，丢失期才
+# 按 htt_track_pad 单调放大。常量保留（1.0 时 htt_kps_bbox 等价于不外扩），便于将来单独回归。
+BBOX_GROW = 1.0
 # 每帧 track bbox 只向 21 点包围盒靠 BBOX_SMOOTH（其余保留上一帧）：纯替换会让裁剪框跟着关键点抖动，
 # 实测单手 fixture 的 21 点强点数在 20/21 之间跳（某个指节点分数在 0.29~0.31 摆动）。
 BBOX_SMOOTH = 0.5
 MAX_TRACKS = 2
-POSE_CAP_FRAME = 8              # 全帧 pose 总次数上限（含跟踪用掉的；防病态帧，不为截断真手）
-CAND_VERIFY_MAX = 12            # 面积降序只验前 12 个候选
+# 全帧 pose 总次数上限（含跟踪用掉的）：4 = 2 个 track + 2 个救援/新候选。旧值 8 在真机 51 帧里触顶
+# 23 次（pose_ms 15.5、total 26.6ms），预算吃掉真手的验证机会；超出的候选只记录不验证。
+POSE_CAP_FRAME = 4
+# 送 pose **之前**的框级去重：与已占位/已接受框 IoU ≥ 0.5 的候选直接丢，不再白烧一次前向。
+# 真机「同手重复框」52 次说明旧版去重发生在 pose 之后（dedupe_post/dedupe_track），预算全花在重复框上。
+IOU_PREDEDUPE = 0.5
+CAND_VERIFY_MAX = 4             # 面积降序只验前 4 个候选（= POSE_CAP_FRAME，多验也是被 cap 挡掉）
 DET_PERIOD = 15                 # 距上次检测 ≥ 15 帧强制触发一次
 # 补缺那只手的冷却：有效 track < 2 时最多每 DET_COOLDOWN 帧试一次检测。没有冷却的话单手场景每帧都跑
 # 检测器（旧版 track_frames=0）；冷却太大会让第二只手出现后迟迟抓不到（验收要求 5 帧内捕获）。
@@ -387,13 +397,15 @@ def htt_kf_update(mean, cov, measure):
 
 
 def htt_track_pad(misses):
-    """track crop 外扩：misses=0 → TRACK_PAD(1.25)；丢失期间随帧数线性放大到 LOST_PAD_MAX(2.5)。"""
+    """track crop 外扩：misses=0 → 严格 TRACK_PAD(1.25)；丢失期单调放大 min(1.25+0.15*misses, 2.5)。
+
+    旧版 misses 1→10 帧线性涨到 2.5，但斜率 0.139/帧且只在「已经丢了」之后才动；改成 0.15/帧后
+    第 1 帧就比 1.25 松，且单调（快速移动时 ROI 只会越来越大，不会因为折返收回来）。
+    """
     miss = int(misses)
     if miss <= 0:
         return TRACK_PAD
-    span = max(1, int(LOST_PAD_GROW_FRAMES) - 1)
-    frac = min(1.0, (miss - 1) / float(span))
-    return round(TRACK_PAD + (LOST_PAD_MAX - TRACK_PAD) * frac, 4)
+    return round(min(TRACK_PAD + LOST_PAD_SLOPE * miss, LOST_PAD_MAX), 4)
 
 
 def htt_kf_ensure(tr):
@@ -552,6 +564,7 @@ def htt_empty_stats():
     """没跑全帧检测时的同形 stats：frame() / _miss_reason 无条件读这些键。"""
     return {"rows": 0, "scoreMax": 0.0, "det_ms": 0.0, "scoreThr": SPAWN_SCORE_THR, "pool": 0,
             "linked": 0, "fresh": 0, "verified": 0, "spawned": 0, "dedupePre": 0, "dedupePost": 0,
+            "dedupePrePose": 0,
             "pose_ms": 0.0, "areaTruncated": 0, "capDropped": [], "spawnRejected": {},
             "pregate": htt_empty_pregate(), "poseGate": [], "evicted": []}
 
@@ -707,13 +720,9 @@ def htt_pose_record_kps(img, kps, bbox, rect, thr, geom, track_id=None, pose_ms=
     pts = [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 4)] for p in kps]
     gm = di.gate_metrics(pts, img.shape[1], img.shape[0])
     verdict = di.gate_verdict(gm, thr[0], thr[1], geom)
-    weak_mean = gm["kpsScoreMean"] < GATE_KPS_MEAN
-    reason = None
-    if verdict["drop"] or weak_mean:
-        parts = list(verdict["bad"] or [])
-        if weak_mean:
-            parts.append("kpsScoreMean %.4f < %.2f" % (gm["kpsScoreMean"], GATE_KPS_MEAN))
-        reason = "; ".join(parts) or "dropped"
+    # 去留只看闸门：硬地板（kpsScoreMean ≥ config.weak_min_score）+ 21 点在画内 + 面积区间，
+    # 低置信时再叠加弱证据。这里不再另设一份 kpsScoreMean 常数——口径只有 detect_image.gate_verdict。
+    reason = None if not verdict["drop"] else ("; ".join(verdict["bad"] or []) or "dropped")
     hd = hn.hn_compute_handedness(pts)
     return {"trackId": track_id, "bbox": [round(float(v), 2) for v in bbox], "cropRect": list(rect),
             "kps21": pts, "kpsStrong": int(sum(1 for p in pts if p[2] >= di.GATE_STRONG)),
@@ -721,7 +730,9 @@ def htt_pose_record_kps(img, kps, bbox, rect, thr, geom, track_id=None, pose_ms=
             "kpsScoreMean": gm["kpsScoreMean"], "kpsMin": gm["kpsScoreMin"],
             "areaOverFrame": gm["areaOverFrame"], "gate": verdict["bad"], "weak": verdict["weak"],
             "hard": verdict["hard"], "soft": verdict["soft"],
-            "accepted": (not verdict["drop"]) and (not weak_mean), "dropReason": reason,
+            "gateRules": verdict["rules"], "hardRules": verdict["hardRules"],
+            "weakRules": verdict["weakRules"],
+            "accepted": not verdict["drop"], "dropReason": reason,
             "handedness": {k: hd.get(k) for k in ("label", "confidence", "cross", "sinTheta", "reason")},
             "pose_ms": round(pose_ms, 3)}
 
@@ -828,7 +839,7 @@ class HttTracker:
         self.counters = {"frames": 0, "trackFrames": 0, "detectFrames": 0, "posesTotal": 0,
                          "capHitFrames": 0, "capDroppedScores": [], "posesPerFrame": [],
                          "spawnAttempt": 0, "spawnOk": 0, "spawnRejected": {}, "evictedStale": 0,
-                         "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0,
+                         "dedupePre": 0, "dedupePost": 0, "dedupeTracks": 0, "dedupePrePose": 0,
                          "relocalizeAttempt": 0, "relocalizeOk": 0, "fullDetectFrames": 0,
                          "batchForwards": 0, "batchPoses": 0, "startupDetectFrames": 0,
                          "poseGateCands": 0, "pregate": htt_empty_pregate(),
@@ -838,7 +849,7 @@ class HttTracker:
                          "rescueAttempts": 0, "rescueOk": 0, "lostFullDetectFrames": 0}
 
     def _reject(self, why, bucket):
-        """spawn 拒绝计数：why ∈ score/pregate/dedupe/pose_cap/full/gate/dedupe_post。"""
+        """spawn 拒绝计数：why ∈ score/pregate/dedupe/dedupe_pre_pose/pose_cap/full/gate/dedupe_post。"""
         bucket[why] = bucket.get(why, 0) + 1
 
     def _miss_reason(self, dstats, pruned):
@@ -858,6 +869,7 @@ class HttTracker:
                     % (dstats.get("relocalize") or {}).get("attempt", 0))
         rej = dstats.get("spawnRejected") or {}
         for stage, key in (("dedupe_post", "same_hand_duplicate(接受后判同手重复框)"),
+                           ("dedupe_pre_pose", "same_hand_duplicate(送 pose 前 IoU 去重)"),
                            ("gate", "detected_but_pose_gate(检测到但 21 点闸门没过)"),
                            ("full", "slot_full(槽位已满 %d 只)" % MAX_TRACKS),
                            ("pose_cap", "pose_cap(全帧 pose 上限触顶)"),
@@ -894,7 +906,7 @@ class HttTracker:
 
     def _full_detect(self, img, poses):
         """跑一次整帧检测：候选 → 分数/几何预筛 → 同手去重（接受前）→ IoU 关联 →
-        面积降序验前 12 个 → 同手去重（接受后）→ 建 track。"""
+        面积降序验前 CAND_VERIFY_MAX(4) 个（送 pose 前再按 IoU 0.5 去一次重）→ 同手去重（接受后）→ 建 track。"""
         h, w = img.shape[:2]
         valid = [t for t in self.tracks if t["hits"] > 0 and t["misses"] < MISS_DETECT]
         thr = FULL_SCORE_THR if len(valid) >= MAX_TRACKS else SPAWN_SCORE_THR
@@ -982,11 +994,39 @@ class HttTracker:
         # 占位前先按它做冲突检查——同一只手的重复框不许把槽位占掉（旧口径把「已 accepted 但尚未过
         # dedupe_post 的候选」也算进 occupied，真第二只手因此被 "full" 直接丢弃，连 pose 都不做）。
         taken = [(t["bbox"], htt_kps_bbox(t["kps21"], w, h)) for t in self.tracks if t["misses"] == 0]
+        # 送 pose 之前的框级去重（IoU ≥ IOU_PREDEDUPE）：同一只手常同时出「紧手框」与「手+手臂大框」，
+        # 两者都过闸门后才在 dedupe_post/dedupe_track 里被摘掉——那时 pose 已经白烧了（真机 52 次）。
+        # 这里在验证前就按 IoU 0.5 去一遍，重复框不再进 pose 队列。
+        n_pre = 0
+        kept_before = []
         for c in fresh[:CAND_VERIFY_MAX]:
+            dup = next((k for k in kept_before if htt_iou(c["bbox"], k["bbox"]) >= IOU_PREDEDUPE), None)
+            if dup is not None:
+                c["stage"] = "dedupe_pre_pose"
+                c["dropReason"] = ("送 pose 前同手去重：bbox IoU %.3f ≥ %.2f（保留面积大的框 %s，省一次前向）"
+                                   % (htt_iou(c["bbox"], dup["bbox"]), IOU_PREDEDUPE,
+                                      [round(float(v), 1) for v in dup["bbox"]]))
+                self._reject("dedupe_pre_pose", rej)
+                n_pre += 1
+                continue
+            kept_before.append(c)
+        for c in fresh[:CAND_VERIFY_MAX]:
+            if c.get("stage") == "dedupe_pre_pose":
+                continue
             if poses >= POSE_CAP_FRAME:
                 c["stage"], c["dropReason"] = "pose_cap", "全帧 pose 上限 %d 触顶" % POSE_CAP_FRAME
                 stats["capDropped"].append(round(float(c["score"]), 4))
                 self._reject("pose_cap", rej)
+                continue
+            # 已接受候选的框同样先比一次 IoU（本轮新占位）：重复框在验证前就被挡掉。
+            dup_taken = next((b for b, _kb in taken if htt_iou(c["bbox"], b) >= IOU_PREDEDUPE), None)
+            if dup_taken is not None:
+                c["stage"] = "dedupe_pre_pose"
+                c["dropReason"] = ("送 pose 前同手去重：与已占位框 IoU %.3f ≥ %.2f（框 %s）"
+                                   % (htt_iou(c["bbox"], dup_taken), IOU_PREDEDUPE,
+                                      [round(float(v), 1) for v in dup_taken]))
+                self._reject("dedupe_pre_pose", rej)
+                n_pre += 1
                 continue
             # 槽位：没有可让位的半死 track（连续 miss ≥ MISS_DETECT）才算真的满，此时不花 pose 直接丢；
             # 有半死 track 时先验证候选，等它过了同手去重再决定让位（避免「同一只手的重复框」把正在
@@ -1073,6 +1113,8 @@ class HttTracker:
         for why, n in rej.items():
             self.counters["spawnRejected"][why] = self.counters["spawnRejected"].get(why, 0) + n
         stats["spawnRejected"] = rej
+        stats["dedupePrePose"] = n_pre
+        self.counters["dedupePrePose"] += n_pre
         stats["evicted"] = evicted
         return stats, poses, diag
 
@@ -1362,6 +1404,7 @@ class HttTracker:
                                 "poseGate": dstats["poseGate"], "cropPad": CAND_PAD,
                                 "linked": dstats["linked"], "spawned": dstats["spawned"],
                                 "dedupePre": dstats["dedupePre"], "dedupePost": dstats["dedupePost"],
+                                 "dedupePrePose": dstats.get("dedupePrePose", 0),
                                 "spawnRejected": dstats["spawnRejected"],
                                 "areaTruncated": dstats["areaTruncated"], "cands": cand_diag})
             if dstats["capDropped"]:
@@ -2348,7 +2391,7 @@ def main():
                "stdWeightPosition": KF_STD_WEIGHT_POSITION,
                "stdWeightVelocity": KF_STD_WEIGHT_VELOCITY,
                "trackPad": TRACK_PAD, "lostPadMax": LOST_PAD_MAX,
-               "lostPadGrowFrames": LOST_PAD_GROW_FRAMES,
+               "lostPadSlope": LOST_PAD_SLOPE, "lostPadGrowFrames": LOST_PAD_GROW_FRAMES,
                "relocalizePad": RELOCALIZE_PAD, "lostFullDetectEvery": LOST_FULL_DETECT_EVERY,
                "rescuePoseReserve": RESCUE_POSE_RESERVE,
                "basis": "ByteTrack kalman_filter.py：_std_weight_position=1/20、_std_weight_velocity=1/160"},
